@@ -45,7 +45,7 @@
 
       <div class="micwrap" id="mw">
         <div class="ring" id="ring"></div>
-        <button class="mic" id="mic" type="button" aria-label="Start streaming">
+        <button class="mic" id="mic" type="button" aria-label="Connect microphone">
           <svg viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="9" y="3" width="6" height="11" rx="3"/>
             <path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>
@@ -53,14 +53,14 @@
         </button>
       </div>
 
-      <p class="small" id="mlabel">Tap to start</p>
+      <p class="small" id="mlabel">Tap to connect</p>
 
       <div class="row" style="margin-top:32px" id="opts">
         <div class="seg" id="modes">
           <button class="on" type="button" data-mode="low">Lowest delay</button>
           <button type="button" data-mode="stable">Most stable</button>
         </div>
-        <button class="link" id="mute" type="button" style="display:none">Mute</button>
+        <button class="link" id="disconnectBtn" type="button" style="display:none">Disconnect</button>
       </div>
     </main>
 

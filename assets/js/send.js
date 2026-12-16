@@ -13,13 +13,13 @@
   const micBtn = document.getElementById('mic');
   const micLabel = document.getElementById('mlabel');
   const modesWrap = document.getElementById('modes');
-  const muteBtn = document.getElementById('mute');
+  const disconnectBtn = document.getElementById('disconnectBtn');
 
   let currentMode = localStorage.getItem(cfg.STORAGE_KEYS.mode) || 'low';
   if (!cfg.AUDIO_MODES[currentMode]) currentMode = 'low';
 
-  let isRunning = false;
-  let isMuted = false;
+  let isConnected = false;
+  let isPaused = false;
   let peer = null;
   let dataConn = null;
   let mediaCall = null;
@@ -46,21 +46,30 @@
   }
 
   function updateControls() {
-    idleBox.style.display = isRunning ? 'none' : 'block';
-    liveBox.style.display = isRunning ? 'block' : 'none';
-    micBtn.classList.toggle('live', isRunning);
-    micBtn.classList.toggle('muted', isRunning && isMuted);
-    micWrap.classList.toggle('live', isRunning && !isMuted);
-    micBtn.setAttribute('aria-label', isRunning ? 'Stop streaming' : 'Start streaming');
-    micLabel.textContent = isRunning ? 'Tap to stop' : 'Tap to start';
-    muteBtn.style.display = isRunning ? 'inline-block' : 'none';
-    muteBtn.textContent = isMuted ? 'Unmute' : 'Mute';
+    idleBox.style.display = isConnected ? 'none' : 'block';
+    liveBox.style.display = isConnected ? 'block' : 'none';
+    micBtn.classList.toggle('live', isConnected && !isPaused);
+    micBtn.classList.toggle('muted', isConnected && isPaused);
+    micWrap.classList.toggle('live', isConnected && !isPaused);
+
+    if (!isConnected) {
+      micBtn.setAttribute('aria-label', 'Connect microphone');
+      micLabel.textContent = 'Tap to connect';
+    } else if (isPaused) {
+      micBtn.setAttribute('aria-label', 'Resume microphone');
+      micLabel.textContent = 'Mic paused · Tap to resume';
+    } else {
+      micBtn.setAttribute('aria-label', 'Pause microphone');
+      micLabel.textContent = 'Tap to pause mic';
+    }
+
+    disconnectBtn.style.display = isConnected ? 'inline-block' : 'none';
   }
 
   function startRingPulse() {
     stopRingPulse();
     ringTimer = setInterval(() => {
-      if (!isRunning || isMuted) {
+      if (!isConnected || isPaused) {
         ringEl.style.transform = 'scale(1)';
         return;
       }
@@ -94,7 +103,7 @@
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && isRunning && !wakeLock) {
+    if (document.visibilityState === 'visible' && isConnected && !wakeLock) {
       requestWakeLock();
     }
   });
@@ -116,7 +125,7 @@
     }
   }
 
-  function stopStreaming(errorMsg) {
+  function disconnectSession(errorMsg) {
     stopRingPulse();
     if (pingTimer) {
       clearInterval(pingTimer);
@@ -145,14 +154,27 @@
     }
 
     releaseWakeLock();
-    isRunning = false;
-    isMuted = false;
+    isConnected = false;
+    isPaused = false;
     delayText.textContent = '-- ms delay';
     updateControls();
     setError(errorMsg || '');
   }
 
-  async function startStreaming() {
+  function togglePause() {
+    if (!isConnected || !localStream) return;
+    isPaused = !isPaused;
+    for (const track of localStream.getAudioTracks()) {
+      track.enabled = !isPaused;
+    }
+    if (dataConn && dataConn.open) {
+      try { dataConn.send({ type: 'mute', muted: isPaused }); } catch (_) {}
+    }
+    updateControls();
+    setLiveState(isPaused ? 'Mic paused' : 'Streaming');
+  }
+
+  async function connectSession() {
     const code = codeInput.value.replace(/\D/g, '').slice(0, 6);
     codeInput.value = code;
     if (code.length !== 6) {
@@ -162,8 +184,8 @@
     }
 
     setError('');
-    isRunning = true;
-    isMuted = false;
+    isConnected = true;
+    isPaused = false;
     updateControls();
     setLiveState('Accessing mic…');
 
@@ -179,7 +201,7 @@
         video: false
       });
     } catch (_) {
-      stopStreaming('Microphone permission denied.');
+      disconnectSession('Microphone permission denied.');
       return;
     }
 
@@ -190,24 +212,24 @@
     peer = new Peer(undefined, cfg.PEER_OPTIONS);
 
     peer.on('error', (err) => {
-      if (!isRunning) return;
+      if (!isConnected) return;
       if (err && err.type === 'peer-unavailable') {
-        stopStreaming('Code not found or expired.');
+        disconnectSession('Code not found or expired.');
       } else {
-        stopStreaming('Connection error. Check network and try again.');
+        disconnectSession('Connection error. Check network and try again.');
       }
     });
 
     peer.on('open', () => {
-      if (!isRunning) return;
+      if (!isConnected) return;
 
       dataConn = peer.connect(targetId, { reliable: true });
 
       dataConn.on('open', () => {
-        if (!isRunning) return;
+        if (!isConnected) return;
         try {
           dataConn.send({ type: 'mode', mode: currentMode });
-          dataConn.send({ type: 'mute', muted: isMuted });
+          dataConn.send({ type: 'mute', muted: isPaused });
         } catch (_) {}
 
         pingTimer = setInterval(() => {
@@ -220,17 +242,17 @@
       dataConn.on('data', (msg) => {
         if (!msg || typeof msg !== 'object') return;
         if (msg.type === 'busy') {
-          stopStreaming('Receiver is already in use by another phone.');
+          disconnectSession('Receiver is already in use by another phone.');
         } else if (msg.type === 'pong' && typeof msg.t === 'number') {
           const oneWay = (performance.now() - msg.t) / 2;
           const jitter = typeof msg.jitterMs === 'number' ? msg.jitterMs : 0;
-          setLiveState(isMuted ? 'Muted' : 'Streaming', oneWay + jitter);
+          setLiveState(isPaused ? 'Mic paused' : 'Streaming', oneWay + jitter);
         }
       });
 
       dataConn.on('close', () => {
-        if (isRunning) {
-          stopStreaming('Disconnected from computer.');
+        if (isConnected) {
+          disconnectSession('Disconnected from computer.');
         }
       });
 
@@ -242,20 +264,20 @@
       if (mediaCall && mediaCall.peerConnection) {
         const pc = mediaCall.peerConnection;
         pc.addEventListener('iceconnectionstatechange', () => {
-          if (!isRunning) return;
+          if (!isConnected) return;
           if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
-            setLiveState(isMuted ? 'Muted' : 'Streaming');
+            setLiveState(isPaused ? 'Mic paused' : 'Streaming');
             startRingPulse();
             applySenderBitrate(pc, currentMode);
           } else if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
-            stopStreaming('Connection lost.');
+            disconnectSession('Connection lost.');
           }
         });
       }
 
       mediaCall.on('close', () => {
-        if (isRunning) {
-          stopStreaming('Disconnected from computer.');
+        if (isConnected) {
+          disconnectSession('Disconnected from computer.');
         }
       });
     });
@@ -267,24 +289,15 @@
   });
 
   micBtn.addEventListener('click', () => {
-    if (isRunning) {
-      stopStreaming('');
+    if (!isConnected) {
+      connectSession();
     } else {
-      startStreaming();
+      togglePause();
     }
   });
 
-  muteBtn.addEventListener('click', () => {
-    if (!isRunning || !localStream) return;
-    isMuted = !isMuted;
-    for (const track of localStream.getAudioTracks()) {
-      track.enabled = !isMuted;
-    }
-    if (dataConn && dataConn.open) {
-      try { dataConn.send({ type: 'mute', muted: isMuted }); } catch (_) {}
-    }
-    updateControls();
-    setLiveState(isMuted ? 'Muted' : 'Streaming');
+  disconnectBtn.addEventListener('click', () => {
+    disconnectSession('');
   });
 
   modesWrap.addEventListener('click', (e) => {
@@ -295,7 +308,7 @@
     currentMode = modeName;
     localStorage.setItem(cfg.STORAGE_KEYS.mode, currentMode);
     updateModeUI();
-    if (isRunning) {
+    if (isConnected) {
       if (dataConn && dataConn.open) {
         try { dataConn.send({ type: 'mode', mode: currentMode }); } catch (_) {}
       }
@@ -306,7 +319,7 @@
   });
 
   window.addEventListener('beforeunload', () => {
-    if (isRunning) stopStreaming('');
+    if (isConnected) disconnectSession('');
   });
 
   updateModeUI();
