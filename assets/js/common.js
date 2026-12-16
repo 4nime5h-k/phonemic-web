@@ -5,6 +5,29 @@
     });
   }
 
+  const VIEWS = ['home', 'receive', 'send', 'setup'];
+
+  function currentRoute() {
+    const h = (location.hash || '#home').slice(1);
+    return VIEWS.indexOf(h) >= 0 ? h : 'home';
+  }
+
+  function applyRoute() {
+    const view = currentRoute();
+    VIEWS.forEach((v) => {
+      const el = document.getElementById('v-' + v);
+      if (el) el.classList.toggle('on', v === view);
+    });
+    document.querySelectorAll('#links a').forEach((a) => {
+      a.classList.toggle('on', a.dataset.v === view);
+    });
+    window.scrollTo(0, 0);
+    window.dispatchEvent(new CustomEvent('phonemic:route', { detail: view }));
+  }
+
+  window.addEventListener('hashchange', applyRoute);
+  window.addEventListener('DOMContentLoaded', applyRoute);
+
   function generateCode() {
     const arr = new Uint32Array(1);
     crypto.getRandomValues(arr);
@@ -22,6 +45,7 @@
   function saveSink(id, label) {
     localStorage.setItem(window.PHONEMIC_CONFIG.STORAGE_KEYS.sinkId, id || '');
     localStorage.setItem(window.PHONEMIC_CONFIG.STORAGE_KEYS.sinkLabel, label || '');
+    window.dispatchEvent(new CustomEvent('phonemic:sink-changed', { detail: id || '' }));
   }
 
   function detectOS() {
@@ -93,6 +117,7 @@
   }
 
   window.PhoneMicCommon = {
+    currentRoute,
     generateCode,
     peerIdFromCode,
     getSavedSinkId,

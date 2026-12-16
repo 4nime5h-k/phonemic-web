@@ -2,54 +2,9 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#fafaf8" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#121211" media="(prefers-color-scheme: dark)">
+  <meta http-equiv="refresh" content="0;url=/#setup">
   <title>PhoneMic — Setup</title>
-  <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="/icons/icon-192.png">
-  <link rel="stylesheet" href="/assets/css/style.css">
+  <script>location.replace('/#setup');</script>
 </head>
-<body>
-  <div class="wrap">
-    <nav>
-      <a class="logo" href="/">PhoneMic</a>
-      <div class="links">
-        <a href="/receive.html">Receiver</a>
-        <a href="/send.html">Sender</a>
-        <a class="on" href="/setup.html">Setup</a>
-      </div>
-    </nav>
-
-    <main>
-      <div class="setup-wrap">
-        <h2>Install your virtual mic</h2>
-        <p class="mute" style="margin:4px 0 20px">Once per computer. Apps need a device to pick as the mic.</p>
-
-        <div class="seg" id="os">
-          <button type="button" data-os="windows">Windows</button>
-          <button type="button" data-os="macos">macOS</button>
-          <button type="button" data-os="linux">Linux</button>
-        </div>
-
-        <ol class="list" id="steps"></ol>
-
-        <div class="out">
-          <select id="dev" aria-label="Output device">
-            <option value="">Default output</option>
-          </select>
-          <button class="btn alt" id="beep" type="button">Test tone</button>
-        </div>
-        <p class="small" id="setupStatus" style="margin-top:8px">Choose the virtual device here once. It is remembered.</p>
-      </div>
-    </main>
-
-    <footer>Free · Audio goes phone to computer directly · Nothing is stored</footer>
-  </div>
-
-  <script src="/assets/js/config.js"></script>
-  <script src="/assets/js/common.js"></script>
-  <script src="/assets/js/setup.js"></script>
-</body>
+<body></body>
 </html>

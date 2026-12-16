@@ -264,7 +264,24 @@
     }
   });
 
+  window.addEventListener('phonemic:sink-changed', async (e) => {
+    const newSinkId = e.detail || '';
+    if (audioCtx && typeof audioCtx.setSinkId === 'function') {
+      try {
+        await audioCtx.setSinkId(newSinkId);
+      } catch (_) {}
+    }
+  });
+
+  window.addEventListener('phonemic:route', (e) => {
+    if (e.detail === 'receive' && !peer) {
+      startNewSession();
+    }
+  });
+
   window.addEventListener('beforeunload', teardownSession);
 
-  startNewSession();
+  if (common.currentRoute() === 'receive') {
+    startNewSession();
+  }
 })();
