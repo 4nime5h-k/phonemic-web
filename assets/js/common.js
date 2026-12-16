@@ -1,0 +1,103 @@
+(function () {
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    });
+  }
+
+  function generateCode() {
+    const arr = new Uint32Array(1);
+    crypto.getRandomValues(arr);
+    return String(arr[0] % 1000000).padStart(6, '0');
+  }
+
+  function peerIdFromCode(code) {
+    return window.PHONEMIC_CONFIG.PEER_PREFIX + code;
+  }
+
+  function getSavedSinkId() {
+    return localStorage.getItem(window.PHONEMIC_CONFIG.STORAGE_KEYS.sinkId) || '';
+  }
+
+  function saveSink(id, label) {
+    localStorage.setItem(window.PHONEMIC_CONFIG.STORAGE_KEYS.sinkId, id || '');
+    localStorage.setItem(window.PHONEMIC_CONFIG.STORAGE_KEYS.sinkLabel, label || '');
+  }
+
+  function detectOS() {
+    const uaDataPlatform = navigator.userAgentData && navigator.userAgentData.platform
+      ? navigator.userAgentData.platform.toLowerCase()
+      : '';
+    const ua = (uaDataPlatform || navigator.platform || navigator.userAgent || '').toLowerCase();
+
+    if (ua.includes('win')) return 'windows';
+    if (ua.includes('mac')) return 'macos';
+    return 'linux';
+  }
+
+  function mungeOpusSdp(sdp, opts) {
+    const ptime = (opts && opts.ptime) || 10;
+    const bitrate = (opts && opts.bitrate) || 64000;
+    const lines = sdp.split('\r\n');
+    let opusPt = null;
+
+    for (const line of lines) {
+      const m = line.match(/^a=rtpmap:(\d+)\s+opus\/48000/i);
+      if (m) {
+        opusPt = m[1];
+        break;
+      }
+    }
+
+    if (!opusPt) return sdp;
+
+    const fmtpParams = [
+      'minptime=10',
+      'useinbandfec=1',
+      'usedtx=0',
+      'stereo=0',
+      'sprop-stereo=0',
+      `maxaveragebitrate=${bitrate}`
+    ].join(';');
+
+    const out = [];
+    let inAudio = false;
+    let sawFmtp = false;
+
+    for (const line of lines) {
+      if (line.startsWith('m=')) {
+        inAudio = line.startsWith('m=audio ');
+      }
+
+      if (inAudio && (line.startsWith('a=ptime:') || line.startsWith('a=maxptime:'))) {
+        continue;
+      }
+
+      if (inAudio && line.startsWith(`a=fmtp:${opusPt} `)) {
+        out.push(`a=fmtp:${opusPt} ${fmtpParams}`);
+        out.push(`a=ptime:${ptime}`);
+        sawFmtp = true;
+        continue;
+      }
+
+      out.push(line);
+
+      if (inAudio && !sawFmtp && line.startsWith(`a=rtpmap:${opusPt} `)) {
+        out.push(`a=fmtp:${opusPt} ${fmtpParams}`);
+        out.push(`a=ptime:${ptime}`);
+        sawFmtp = true;
+      }
+    }
+
+    return out.join('\r\n');
+  }
+
+  window.PhoneMicCommon = {
+    generateCode,
+    peerIdFromCode,
+    getSavedSinkId,
+    saveSink,
+    detectOS,
+    mungeOpusSdp
+  };
+})();

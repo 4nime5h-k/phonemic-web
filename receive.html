@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#fafaf8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#121211" media="(prefers-color-scheme: dark)">
+  <title>PhoneMic — Receiver</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/assets/css/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <nav>
+      <a class="logo" href="/">PhoneMic</a>
+      <div class="links">
+        <a class="on" href="/receive.html">Receiver</a>
+        <a href="/send.html">Sender</a>
+        <a href="/setup.html">Setup</a>
+      </div>
+    </nav>
+
+    <main class="c">
+      <p class="small">Enter this code on your phone</p>
+      <div class="code" id="rcode" aria-live="polite">------</div>
+      <span class="status" id="rstatus" aria-live="polite"><span class="dot"></span><span id="rtext">Waiting for phone</span></span>
+    </main>
+
+    <footer>Free · Audio goes phone to computer directly · Nothing is stored</footer>
+  </div>
+
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="/assets/js/config.js"></script>
+  <script src="/assets/js/common.js"></script>
+  <script src="/assets/js/receive.js"></script>
+</body>
+</html>
