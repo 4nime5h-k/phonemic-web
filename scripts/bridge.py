@@ -37,7 +37,13 @@ try:
     gi.require_version("GstSdp", "1.0")
     from gi.repository import Gst, GstWebRTC, GstSdp, GLib
     Gst.init(None)
-    if Gst.ElementFactory.find("webrtcbin") and Gst.ElementFactory.find("v4l2sink"):
+    if (
+        Gst.ElementFactory.find("webrtcbin")
+        and Gst.ElementFactory.find("v4l2sink")
+        and Gst.ElementFactory.find("nicesrc")
+        and Gst.ElementFactory.find("dtlsenc")
+        and Gst.ElementFactory.find("srtpenc")
+    ):
         HAS_GST_WEBRTC = True
 except Exception:
     HAS_GST_WEBRTC = False
@@ -207,7 +213,11 @@ class GstWebRtcSession:
     def _on_answer_created(self, promise, _u1, _u2):
         promise.wait()
         reply = promise.get_reply()
+        if not reply:
+            return
         answer = reply.get_value("answer")
+        if answer is None:
+            return
         set_promise = Gst.Promise.new()
         self.webrtc.emit("set-local-description", answer, set_promise)
         sdp_text = answer.sdp.as_text()
@@ -232,9 +242,9 @@ class GstWebRtcSession:
     def _apply_transform(self):
         if not self.videoflip:
             return
-        # GstVideoFlipMethod: 0=none, 1=clockwise(90), 2=rotate-180, 3=counterclockwise(270), 4=horizontal-flip
-        method_map = {0: 0, 90: 1, 180: 2, 270: 3}
-        m = method_map.get(self.rotation, 0)
+        # GstVideoFlipMethod: 0=none, 1=90r, 2=180, 3=90l, 4=horiz, 8=automatic
+        method_map = {0: 8, 90: 1, 180: 2, 270: 3}
+        m = method_map.get(self.rotation, 8)
         if self.mirror and self.rotation == 0:
             m = 4
         try:
