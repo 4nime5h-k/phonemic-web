@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>usephone — OBS Clean Output</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+    }
+    video {
+      width: 100vw;
+      height: 100vh;
+      object-fit: cover;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <video id="obsVideo" autoplay playsinline muted></video>
+
+  <script src="/assets/js/config.js"></script>
+  <script src="/assets/js/common.js"></script>
+  <script src="/assets/js/signaling.js"></script>
+  <script>
+    (function () {
+      const videoEl = document.getElementById('obsVideo');
+      const common = window.UsephoneCommon;
+      const code = common.getSavedCode();
+      if (!code) return;
+
+      const sig = new window.UsephoneSignaling({
+        code,
+        role: 'receiver',
+        onTrack: (stream) => {
+          if (stream.getVideoTracks().length > 0) {
+            videoEl.srcObject = stream;
+          }
+        },
+        onData: (msg) => {
+          if (msg && msg.type === 'filters') {
+            videoEl.style.filter = common.buildCssFilter(msg.filters);
+            videoEl.style.transform = msg.filters && msg.filters.mirror ? 'scaleX(-1)' : 'none';
+          }
+        }
+      });
+
+      sig.startReceiver();
+      window.addEventListener('beforeunload', () => sig.close(false));
+    })();
+  </script>
+</body>
+</html>

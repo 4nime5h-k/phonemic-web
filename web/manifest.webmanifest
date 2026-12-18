@@ -1,13 +1,13 @@
 {
-  "name": "PhoneMic Web",
-  "short_name": "PhoneMic",
-  "description": "Turn any phone into a low-delay wireless microphone for your computer.",
-  "start_url": "/",
+  "name": "usephone",
+  "short_name": "usephone",
+  "description": "Turn any phone into a wireless Mic, Camera, and Extended Display.",
+  "start_url": "/app.html",
   "scope": "/",
   "display": "standalone",
-  "orientation": "portrait",
-  "background_color": "#fafaf8",
-  "theme_color": "#fafaf8",
+  "orientation": "any",
+  "background_color": "#121211",
+  "theme_color": "#121211",
   "icons": [
     {
       "src": "/icons/icon-192.png",

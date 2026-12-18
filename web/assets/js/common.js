@@ -5,28 +5,7 @@
     });
   }
 
-  const VIEWS = ['home', 'receive', 'send', 'setup'];
-
-  function currentRoute() {
-    const h = (location.hash || '#home').slice(1);
-    return VIEWS.indexOf(h) >= 0 ? h : 'home';
-  }
-
-  function applyRoute() {
-    const view = currentRoute();
-    VIEWS.forEach((v) => {
-      const el = document.getElementById('v-' + v);
-      if (el) el.classList.toggle('on', v === view);
-    });
-    document.querySelectorAll('#links a').forEach((a) => {
-      a.classList.toggle('on', a.dataset.v === view);
-    });
-    window.scrollTo(0, 0);
-    window.dispatchEvent(new CustomEvent('phonemic:route', { detail: view }));
-  }
-
-  window.addEventListener('hashchange', applyRoute);
-  window.addEventListener('DOMContentLoaded', applyRoute);
+  const cfg = window.USEPHONE_CONFIG;
 
   function generateCode() {
     const arr = new Uint32Array(1);
@@ -34,18 +13,42 @@
     return String(arr[0] % 1000000).padStart(6, '0');
   }
 
-  function peerIdFromCode(code) {
-    return window.PHONEMIC_CONFIG.PEER_PREFIX + code;
+  function getSavedCode() {
+    const c = localStorage.getItem(cfg.STORAGE_KEYS.code) || '';
+    return /^\d{6}$/.test(c) ? c : '';
+  }
+
+  function saveCode(code) {
+    if (code) {
+      localStorage.setItem(cfg.STORAGE_KEYS.code, code);
+    } else {
+      localStorage.removeItem(cfg.STORAGE_KEYS.code);
+    }
+  }
+
+  function getOrCreateCode() {
+    let code = getSavedCode();
+    if (!code) {
+      code = generateCode();
+      saveCode(code);
+    }
+    return code;
   }
 
   function getSavedSinkId() {
-    return localStorage.getItem(window.PHONEMIC_CONFIG.STORAGE_KEYS.sinkId) || '';
+    return localStorage.getItem(cfg.STORAGE_KEYS.sinkId) || '';
+  }
+
+  function getSavedSinkLabel() {
+    return localStorage.getItem(cfg.STORAGE_KEYS.sinkLabel) || 'Default output';
   }
 
   function saveSink(id, label) {
-    localStorage.setItem(window.PHONEMIC_CONFIG.STORAGE_KEYS.sinkId, id || '');
-    localStorage.setItem(window.PHONEMIC_CONFIG.STORAGE_KEYS.sinkLabel, label || '');
-    window.dispatchEvent(new CustomEvent('phonemic:sink-changed', { detail: id || '' }));
+    localStorage.setItem(cfg.STORAGE_KEYS.sinkId, id || '');
+    localStorage.setItem(cfg.STORAGE_KEYS.sinkLabel, label || 'Default output');
+    window.dispatchEvent(new CustomEvent('usephone:sink-changed', {
+      detail: { id: id || '', label: label || 'Default output' }
+    }));
   }
 
   function detectOS() {
@@ -59,17 +62,24 @@
     return 'linux';
   }
 
-  function mungeOpusSdp(sdp, opts) {
+  // Strictly scopes Opus tuning to the m=audio section so m=video is untouched
+  function mungeAudioSdp(sdp, opts) {
     const ptime = (opts && opts.ptime) || 10;
     const bitrate = (opts && opts.bitrate) || 64000;
     const lines = sdp.split('\r\n');
     let opusPt = null;
+    let inAudio = false;
 
     for (const line of lines) {
-      const m = line.match(/^a=rtpmap:(\d+)\s+opus\/48000/i);
-      if (m) {
-        opusPt = m[1];
-        break;
+      if (line.startsWith('m=')) {
+        inAudio = line.startsWith('m=audio ');
+      }
+      if (inAudio) {
+        const m = line.match(/^a=rtpmap:(\d+)\s+opus\/48000/i);
+        if (m) {
+          opusPt = m[1];
+          break;
+        }
       }
     }
 
@@ -85,7 +95,7 @@
     ].join(';');
 
     const out = [];
-    let inAudio = false;
+    inAudio = false;
     let sawFmtp = false;
 
     for (const line of lines) {
@@ -116,13 +126,25 @@
     return out.join('\r\n');
   }
 
-  window.PhoneMicCommon = {
-    currentRoute,
+  function buildCssFilter(f) {
+    if (!f) return 'none';
+    const b = f.brightness != null ? f.brightness : 100;
+    const c = f.contrast != null ? f.contrast : 100;
+    const s = f.saturation != null ? f.saturation : 100;
+    const w = f.warmth != null ? f.warmth : 0;
+    return `brightness(${b}%) contrast(${c}%) saturate(${s}%) sepia(${w}%)`;
+  }
+
+  window.UsephoneCommon = {
     generateCode,
-    peerIdFromCode,
+    getSavedCode,
+    saveCode,
+    getOrCreateCode,
     getSavedSinkId,
+    getSavedSinkLabel,
     saveSink,
     detectOS,
-    mungeOpusSdp
+    mungeAudioSdp,
+    buildCssFilter
   };
 })();

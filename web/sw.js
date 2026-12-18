@@ -1,15 +1,16 @@
-const CACHE_NAME = 'phonemic-web-v3';
+const CACHE_NAME = 'usephone-web-v1';
 const APP_SHELL = [
   '/',
   '/index.html',
+  '/app.html',
+  '/receive-cam.html',
   '/manifest.webmanifest',
   '/assets/css/style.css',
   '/assets/js/config.js',
   '/assets/js/common.js',
-  '/assets/js/receive.js',
-  '/assets/js/send.js',
-  '/assets/js/setup.js',
+  '/assets/js/signaling.js',
   '/assets/js/audio-worklet.js',
+  '/assets/js/app.js',
   '/icons/icon.svg',
   '/icons/icon-192.png',
   '/icons/icon-512.png'
@@ -38,7 +39,6 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Network-first so Vercel updates apply immediately on one refresh
   event.respondWith(
     fetch(request)
       .then((response) => {

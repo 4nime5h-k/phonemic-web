@@ -1,0 +1,11 @@
+name = "usephone-signaling"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[[kv_namespaces]]
+binding = "USEPHONE_CODES"
+id = "6743ddcd54824566ba9343ca8f6b5ab8"
+preview_id = "REPLACE_WITH_PREVIEW_KV_NAMESPACE_ID"
+
+[vars]
+ALLOWED_ORIGIN = "*"
