@@ -30,6 +30,8 @@
   let activeCall = null;
   let activeConn = null;
   let retryTimer = null;
+  let nativeMode = false;
+  let nativePollTimer = null;
 
   let bridgeWs = null;
   let bridgePc = null;
@@ -83,6 +85,14 @@
     obsVideo.style.transform = cssTransform;
     if (rotateBtn) rotateBtn.textContent = `Rotate: ${videoRotation}°`;
     localStorage.setItem(cfg.STORAGE_KEYS.filters, JSON.stringify(filters));
+    if (nativeMode && cfg.BRIDGE_URL) {
+      fetch(`${cfg.BRIDGE_URL}/control`, {
+        method: 'POST',
+        mode: 'cors',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rotation: videoRotation, mirror: filters.mirror, filters })
+      }).catch(() => {});
+    }
     if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN && bridgeMode === 'webrtc') {
       try {
         bridgeWs.send(JSON.stringify({ type: 'transform', rotation: videoRotation, mirror: filters.mirror }));
@@ -98,23 +108,24 @@
   }
 
   async function checkBridgeStatus() {
-    if (!cfg.BRIDGE_URL) return;
+    if (!cfg.BRIDGE_URL) return null;
     try {
       const res = await fetch(`${cfg.BRIDGE_URL}/status`, { mode: 'cors' });
       if (!res.ok) throw new Error('status');
       const data = await res.json();
       if (data.mode) bridgeMode = data.mode;
       if (data.ok) {
-        const suffix = data.mode === 'webrtc' ? 'HD' : 'Compat';
+        const suffix = data.native ? 'Native' : (data.mode === 'webrtc' ? 'HD' : 'Compat');
         setVcamBadge(
           data.streaming ? 'live' : 'ready',
           data.streaming
-            ? `Virtual Cam Live (${data.label || 'PhoneCam'} · ${suffix})`
-            : `Virtual Cam Ready (${data.label || 'PhoneCam'} · ${suffix})`
+            ? `Virtual Cam & Mic Live (${data.label || 'PhoneCam'} · ${suffix})`
+            : `Virtual Cam & Mic Ready (${data.label || 'PhoneCam'} · ${suffix})`
         );
       } else {
         setVcamBadge('off', 'Virtual Cam: No /dev/video* found');
       }
+      return data;
     } catch (_) {
       const isHttps = location.protocol === 'https:';
       setVcamBadge(
@@ -123,6 +134,7 @@
           ? 'Virtual Cam blocked (disable Brave Shields or open http://localhost:19837/#receive)'
           : 'Virtual Cam: Run setup script once'
       );
+      return null;
     }
   }
 
@@ -476,12 +488,38 @@
 
   function teardownPeer() {
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    if (nativePollTimer) { clearInterval(nativePollTimer); nativePollTimer = null; }
     clearActiveConnection();
     if (peer) { try { peer.destroy(); } catch (_) {} peer = null; }
   }
 
-  function startSession(allowRetry) {
+  function applyNativeStatus(data) {
+    if (!data || !data.native || !data.code) return false;
+    nativeMode = true;
+    codeDisplay.textContent = data.code;
+    setStatus(Boolean(data.streaming));
+    rxCamBox.style.display = data.streaming ? 'block' : 'none';
+    const previewBox = rxCamBox.querySelector('.preview-box');
+    if (previewBox) previewBox.style.display = 'none';
+    return true;
+  }
+
+  async function startSession(allowRetry) {
     teardownPeer();
+    const bridgeData = await checkBridgeStatus();
+    if (applyNativeStatus(bridgeData)) {
+      applyFilters();
+      nativePollTimer = setInterval(async () => {
+        if (common.currentRoute() !== 'receive') return;
+        const d = await checkBridgeStatus();
+        applyNativeStatus(d);
+      }, 1500);
+      return;
+    }
+
+    nativeMode = false;
+    const previewBox = rxCamBox.querySelector('.preview-box');
+    if (previewBox) previewBox.style.display = 'block';
     const code = common.getOrCreateCode();
     codeDisplay.textContent = code;
 
@@ -590,12 +628,32 @@
     });
   }
 
-  newCodeBtn.addEventListener('click', () => {
+  newCodeBtn.addEventListener('click', async () => {
+    if (nativeMode && cfg.BRIDGE_URL) {
+      try {
+        const res = await fetch(`${cfg.BRIDGE_URL}/new-code`, { method: 'POST', mode: 'cors' });
+        const d = await res.json();
+        if (d.code) codeDisplay.textContent = d.code;
+        setStatus(false);
+        rxCamBox.style.display = 'none';
+      } catch (_) {}
+      return;
+    }
     common.saveCode(common.generateCode());
     startSession(false);
   });
 
-  rxDisconnectBtn.addEventListener('click', () => {
+  rxDisconnectBtn.addEventListener('click', async () => {
+    if (nativeMode && cfg.BRIDGE_URL) {
+      try {
+        const res = await fetch(`${cfg.BRIDGE_URL}/disconnect`, { method: 'POST', mode: 'cors' });
+        const d = await res.json();
+        if (d.code) codeDisplay.textContent = d.code;
+        setStatus(false);
+        rxCamBox.style.display = 'none';
+      } catch (_) {}
+      return;
+    }
     if (activeConn && activeConn.open) {
       try { activeConn.send({ type: 'bye' }); } catch (_) {}
     }
