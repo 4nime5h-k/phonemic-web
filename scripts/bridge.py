@@ -69,11 +69,12 @@ def start_ffmpeg(dev):
         "ffmpeg",
         "-hide_banner",
         "-loglevel", "error",
+        "-fflags", "nobuffer",
+        "-flags", "low_delay",
         "-f", "image2pipe",
         "-vcodec", "mjpeg",
-        "-framerate", "30",
         "-i", "pipe:0",
-        "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p",
+        "-pix_fmt", "yuv420p",
         "-f", "v4l2",
         dev,
     ]
@@ -110,7 +111,9 @@ async def read_ws_frame(reader):
     payload = await reader.readexactly(length) if length > 0 else b""
 
     if masked and length > 0:
-        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        # C-speed big-int XOR unmasking (avoids per-byte Python loop lag)
+        rep = (mask_key * ((length // 4) + 1))[:length]
+        payload = (int.from_bytes(payload, "little") ^ int.from_bytes(rep, "little")).to_bytes(length, "little")
 
     return opcode, payload
 

@@ -17,8 +17,31 @@
   const disconnectBtn = document.getElementById('disconnectBtn');
 
   const txCamBox = document.getElementById('txCamBox');
+  const txPreviewBox = document.getElementById('txPreviewBox');
   const txVideo = document.getElementById('txVideo');
+  const txHud = document.getElementById('txHud');
+  const txLivePill = document.getElementById('txLivePill');
+  const txHudTimer = document.getElementById('txHudTimer');
+  const txGridBtn = document.getElementById('txGridBtn');
+  const txFilterBtn = document.getElementById('txFilterBtn');
+  const txSettingsBtn = document.getElementById('txSettingsBtn');
+  const txFsBtn = document.getElementById('txFsBtn');
   const flipCamBtn = document.getElementById('flipCamBtn');
+  const txPauseBtn = document.getElementById('txPauseBtn');
+  const txCamStopBtn = document.getElementById('txCamStopBtn');
+  const txFilterDrawer = document.getElementById('txFilterDrawer');
+  const txSettingsDrawer = document.getElementById('txSettingsDrawer');
+  const txFilterPresets = document.getElementById('txFilterPresets');
+  const txRngBrightness = document.getElementById('txRngBrightness');
+  const txRngContrast = document.getElementById('txRngContrast');
+  const txRngSaturation = document.getElementById('txRngSaturation');
+  const txRngWarmth = document.getElementById('txRngWarmth');
+  const txValBrightness = document.getElementById('txValBrightness');
+  const txValContrast = document.getElementById('txValContrast');
+  const txValSaturation = document.getElementById('txValSaturation');
+  const txValWarmth = document.getElementById('txValWarmth');
+  const txSettingsFlipBtn = document.getElementById('txSettingsFlipBtn');
+  const txMirrorBtn = document.getElementById('txMirrorBtn');
   const gridOverlay = document.getElementById('gridOverlay');
   const gridGroup = document.getElementById('gridGroup');
   const hwControlsCard = document.getElementById('hwControlsCard');
@@ -43,7 +66,20 @@
   let localStream = null;
   let pingTimer = null;
   let ringTimer = null;
+  let hudTimer = null;
+  let elapsedTimer = null;
+  let streamStartMs = 0;
   let wakeLock = null;
+  let txMirror = true;
+  let txFilters = (() => {
+    try {
+      return JSON.parse(localStorage.getItem(cfg.STORAGE_KEYS.filters) || 'null') || {
+        brightness: 100, contrast: 100, saturation: 100, warmth: 0, mirror: false
+      };
+    } catch (_) {
+      return { brightness: 100, contrast: 100, saturation: 100, warmth: 0, mirror: false };
+    }
+  })();
 
   function updateModeUI() {
     modesWrap.querySelectorAll('button').forEach((btn) => {
@@ -62,7 +98,82 @@
     gridGroup.querySelectorAll('button').forEach((b) => {
       b.classList.toggle('on', b.dataset.grid === gridMode);
     });
+    if (txGridBtn) txGridBtn.classList.toggle('on', gridMode !== 'off');
     localStorage.setItem(cfg.STORAGE_KEYS.grid, gridMode);
+  }
+
+  function applyTxFilters(syncRemote) {
+    if (txRngBrightness) {
+      txRngBrightness.value = txFilters.brightness;
+      txRngContrast.value = txFilters.contrast;
+      txRngSaturation.value = txFilters.saturation;
+      txRngWarmth.value = txFilters.warmth;
+      txValBrightness.textContent = `${txFilters.brightness}%`;
+      txValContrast.textContent = `${txFilters.contrast}%`;
+      txValSaturation.textContent = `${txFilters.saturation}%`;
+      txValWarmth.textContent = `${txFilters.warmth}%`;
+    }
+    txVideo.style.filter = common.buildCssFilter(txFilters);
+    localStorage.setItem(cfg.STORAGE_KEYS.filters, JSON.stringify(txFilters));
+    if (syncRemote && dataConn && dataConn.open) {
+      try { dataConn.send({ type: 'filters', filters: txFilters }); } catch (_) {}
+    }
+  }
+
+  function anyDrawerOpen() {
+    return (txFilterDrawer && txFilterDrawer.classList.contains('open')) ||
+      (txSettingsDrawer && txSettingsDrawer.classList.contains('open'));
+  }
+
+  function scheduleHudHide() {
+    if (hudTimer) clearTimeout(hudTimer);
+    if (!txHud) return;
+    hudTimer = setTimeout(() => {
+      if (!anyDrawerOpen()) txHud.classList.remove('visible');
+    }, 4000);
+  }
+
+  function showHud() {
+    if (!txHud) return;
+    txHud.classList.add('visible');
+    scheduleHudHide();
+  }
+
+  function closeDrawers() {
+    if (txFilterDrawer) txFilterDrawer.classList.remove('open');
+    if (txSettingsDrawer) txSettingsDrawer.classList.remove('open');
+    if (txFilterBtn) txFilterBtn.classList.remove('on');
+    if (txSettingsBtn) txSettingsBtn.classList.remove('on');
+    scheduleHudHide();
+  }
+
+  function toggleDrawer(drawer, btn) {
+    const willOpen = !drawer.classList.contains('open');
+    closeDrawers();
+    if (willOpen) {
+      drawer.classList.add('open');
+      if (btn) btn.classList.add('on');
+      if (hudTimer) clearTimeout(hudTimer);
+      txHud.classList.add('visible');
+    }
+  }
+
+  function startElapsedTimer() {
+    if (elapsedTimer) clearInterval(elapsedTimer);
+    streamStartMs = Date.now();
+    const tick = () => {
+      if (!txHudTimer) return;
+      const secs = Math.floor((Date.now() - streamStartMs) / 1000);
+      const mm = String(Math.floor(secs / 60)).padStart(2, '0');
+      const ss = String(secs % 60).padStart(2, '0');
+      txHudTimer.textContent = `${isPaused ? 'PAUSED' : 'LIVE'} · ${mm}:${ss}`;
+    };
+    tick();
+    elapsedTimer = setInterval(tick, 1000);
+  }
+
+  function stopElapsedTimer() {
+    if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
   }
 
   gridGroup.addEventListener('click', (e) => {
@@ -100,6 +211,9 @@
       micBtn.setAttribute('aria-label', 'Pause');
       micLabel.textContent = streamType === 'cam' ? 'Streaming camera' : 'Tap to pause mic';
     }
+
+    if (txPauseBtn) txPauseBtn.textContent = isPaused ? '▶' : '❚❚';
+    if (txLivePill) txLivePill.classList.toggle('paused', isPaused);
 
     disconnectBtn.style.display = isConnected ? 'inline-flex' : 'none';
   }
@@ -214,9 +328,12 @@
   }
 
   function updateFlipUI() {
-    if (!flipCamBtn) return;
-    flipCamBtn.textContent = facingMode === 'user' ? 'Camera: Front' : 'Camera: Back';
-    txVideo.style.transform = facingMode === 'user' ? 'scaleX(-1)' : 'none';
+    const label = facingMode === 'user' ? '↻ Front' : '↻ Back';
+    if (flipCamBtn) flipCamBtn.textContent = label;
+    if (txSettingsFlipBtn) txSettingsFlipBtn.textContent = facingMode === 'user' ? 'Lens: Front' : 'Lens: Back';
+    const shouldMirror = facingMode === 'user' && txMirror;
+    txVideo.style.transform = shouldMirror ? 'scaleX(-1)' : 'none';
+    if (txMirrorBtn) txMirrorBtn.textContent = `Mirror: ${txMirror ? 'On' : 'Off'}`;
   }
 
   async function applySenderBitrate(pc, modeName) {
@@ -230,7 +347,8 @@
         if (sender.track.kind === 'audio') {
           params.encodings[0].maxBitrate = mode.bitrate;
         } else if (sender.track.kind === 'video') {
-          params.encodings[0].maxBitrate = cfg.VIDEO_BITRATE || 2500000;
+          params.degradationPreference = 'maintain-resolution';
+          params.encodings[0].maxBitrate = cfg.VIDEO_BITRATE || 4000000;
           params.encodings[0].maxFramerate = 30;
         }
         await sender.setParameters(params);
@@ -239,6 +357,14 @@
   }
 
   function stopLocalStream() {
+    stopElapsedTimer();
+    closeDrawers();
+    if (txPreviewBox) {
+      txPreviewBox.classList.remove('cam-fs');
+      if (document.fullscreenElement === txPreviewBox) {
+        try { document.exitFullscreen(); } catch (_) {}
+      }
+    }
     if (localStream) {
       for (const track of localStream.getTracks()) track.stop();
       localStream = null;
@@ -274,7 +400,7 @@
   function togglePause() {
     if (!isConnected || !localStream) return;
     isPaused = !isPaused;
-    for (const track of localStream.getAudioTracks()) {
+    for (const track of localStream.getTracks()) {
       track.enabled = !isPaused;
     }
     if (dataConn && dataConn.open) {
@@ -333,6 +459,9 @@
       txVideo.srcObject = localStream;
       txCamBox.style.display = 'block';
       updateFlipUI();
+      applyTxFilters(false);
+      startElapsedTimer();
+      showHud();
       renderHardwareControls(vTrack);
     }
     return localStream;
@@ -557,8 +686,99 @@
   });
 
   if (flipCamBtn) {
-    flipCamBtn.addEventListener('click', flipCamera);
+    flipCamBtn.addEventListener('click', (e) => { e.stopPropagation(); flipCamera(); scheduleHudHide(); });
   }
+  if (txSettingsFlipBtn) {
+    txSettingsFlipBtn.addEventListener('click', () => flipCamera());
+  }
+  if (txMirrorBtn) {
+    txMirrorBtn.addEventListener('click', () => {
+      txMirror = !txMirror;
+      updateFlipUI();
+    });
+  }
+  if (txPreviewBox) {
+    txPreviewBox.addEventListener('click', (e) => {
+      if (e.target.closest('button, input, select, .cam-drawer')) return;
+      if (anyDrawerOpen()) {
+        closeDrawers();
+        return;
+      }
+      if (txHud.classList.contains('visible')) {
+        txHud.classList.remove('visible');
+      } else {
+        showHud();
+      }
+    });
+  }
+  if (txPauseBtn) {
+    txPauseBtn.addEventListener('click', (e) => { e.stopPropagation(); togglePause(); scheduleHudHide(); });
+  }
+  if (txCamStopBtn) {
+    txCamStopBtn.addEventListener('click', (e) => { e.stopPropagation(); disconnectSession('', true); });
+  }
+  if (txGridBtn) {
+    txGridBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const order = ['off', 'thirds', 'crosshair'];
+      gridMode = order[(order.indexOf(gridMode) + 1) % order.length];
+      applyGridUI();
+      scheduleHudHide();
+    });
+  }
+  if (txFilterBtn) {
+    txFilterBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleDrawer(txFilterDrawer, txFilterBtn); });
+  }
+  if (txSettingsBtn) {
+    txSettingsBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleDrawer(txSettingsDrawer, txSettingsBtn); });
+  }
+  if (txFsBtn) {
+    txFsBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const inFs = document.fullscreenElement === txPreviewBox || txPreviewBox.classList.contains('cam-fs');
+      if (inFs) {
+        txPreviewBox.classList.remove('cam-fs');
+        if (document.fullscreenElement === txPreviewBox) {
+          try { await document.exitFullscreen(); } catch (_) {}
+        }
+      } else {
+        try {
+          if (txPreviewBox.requestFullscreen) {
+            await txPreviewBox.requestFullscreen();
+          } else {
+            txPreviewBox.classList.add('cam-fs');
+          }
+        } catch (_) {
+          txPreviewBox.classList.add('cam-fs');
+        }
+      }
+      scheduleHudHide();
+    });
+  }
+  document.querySelectorAll('[data-close-drawer]').forEach((btn) => {
+    btn.addEventListener('click', (e) => { e.stopPropagation(); closeDrawers(); });
+  });
+  if (txFilterPresets) {
+    txFilterPresets.addEventListener('click', (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      const fp = cfg.FILTER_PRESETS[b.dataset.fp];
+      if (!fp) return;
+      txFilterPresets.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+      txFilters = { ...txFilters, ...fp };
+      applyTxFilters(true);
+    });
+  }
+  [txRngBrightness, txRngContrast, txRngSaturation, txRngWarmth].forEach((el) => {
+    if (!el) return;
+    el.addEventListener('input', () => {
+      txFilters.brightness = Number(txRngBrightness.value);
+      txFilters.contrast = Number(txRngContrast.value);
+      txFilters.saturation = Number(txRngSaturation.value);
+      txFilters.warmth = Number(txRngWarmth.value);
+      applyTxFilters(true);
+    });
+  });
 
   const savedCode = common.getSavedCode();
   if (savedCode) codeInput.value = savedCode;

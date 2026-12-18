@@ -117,11 +117,15 @@
 
     const out = [];
     inAudio = false;
+    let inVideo = false;
     let sawFmtp = false;
+    let addedVideoBw = false;
 
     for (const line of lines) {
       if (line.startsWith('m=')) {
         inAudio = line.startsWith('m=audio ');
+        inVideo = line.startsWith('m=video ');
+        addedVideoBw = false;
       }
 
       if (inAudio && (line.startsWith('a=ptime:') || line.startsWith('a=maxptime:'))) {
@@ -135,7 +139,18 @@
         continue;
       }
 
+      if (inVideo && line.startsWith('b=AS:')) {
+        out.push('b=AS:4000');
+        addedVideoBw = true;
+        continue;
+      }
+
       out.push(line);
+
+      if (inVideo && !addedVideoBw && line.startsWith('c=IN ')) {
+        out.push('b=AS:4000');
+        addedVideoBw = true;
+      }
 
       if (inAudio && !sawFmtp && line.startsWith(`a=rtpmap:${opusPt} `)) {
         out.push(`a=fmtp:${opusPt} ${fmtpParams}`);

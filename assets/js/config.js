@@ -18,7 +18,7 @@ window.USEPHONE_CONFIG = {
 
   BRIDGE_URL: 'http://127.0.0.1:19837',
   BRIDGE_WS: 'ws://127.0.0.1:19837/video',
-  VIDEO_BITRATE: 2500000,
+  VIDEO_BITRATE: 4000000,
 
   PEER_OPTIONS: {
     host: '0.peerjs.com',

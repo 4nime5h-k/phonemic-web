@@ -121,6 +121,8 @@
 
     if (!bridgeCanvas) {
       bridgeCanvas = document.createElement('canvas');
+      bridgeCanvas.width = 1280;
+      bridgeCanvas.height = 720;
       bridgeCtx = bridgeCanvas.getContext('2d', { alpha: false });
     }
 
@@ -131,45 +133,57 @@
       return;
     }
 
+    const pushFrame = () => {
+      if (!bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) return;
+      if (encodingFrame || bridgeWs.bufferedAmount > 262144) return;
+      const vw = rxVideo.videoWidth;
+      const vh = rxVideo.videoHeight;
+      if (!vw || !vh) return;
+
+      const cw = 1280;
+      const ch = 720;
+      const swap = videoRotation === 90 || videoRotation === 270;
+      const srcW = swap ? vh : vw;
+      const srcH = swap ? vw : vh;
+      const scale = Math.min(cw / srcW, ch / srcH);
+      const drawW = vw * scale;
+      const drawH = vh * scale;
+
+      bridgeCtx.save();
+      bridgeCtx.fillStyle = '#000';
+      bridgeCtx.fillRect(0, 0, cw, ch);
+      const cssF = common.buildCssFilter(filters);
+      if (cssF !== 'none') bridgeCtx.filter = cssF;
+      bridgeCtx.translate(cw / 2, ch / 2);
+      if (videoRotation) bridgeCtx.rotate((videoRotation * Math.PI) / 180);
+      if (filters.mirror) bridgeCtx.scale(-1, 1);
+      bridgeCtx.drawImage(rxVideo, -drawW / 2, -drawH / 2, drawW, drawH);
+      bridgeCtx.restore();
+
+      encodingFrame = true;
+      bridgeCanvas.toBlob((blob) => {
+        encodingFrame = false;
+        if (!blob || !bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) return;
+        blob.arrayBuffer().then((buf) => {
+          if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
+            bridgeWs.send(buf);
+          }
+        }).catch(() => {});
+      }, 'image/jpeg', 0.88);
+    };
+
     bridgeWs.onopen = () => {
       setVcamBadge('live', 'Virtual Cam Live (PhoneCam)');
-      bridgeTimer = setInterval(() => {
-        if (!bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) return;
-        if (encodingFrame || bridgeWs.bufferedAmount > 262144) return;
-        const vw = rxVideo.videoWidth;
-        const vh = rxVideo.videoHeight;
-        if (!vw || !vh) return;
-
-        const swap = videoRotation === 90 || videoRotation === 270;
-        const cw = (swap ? vh : vw) & ~1;
-        const ch = (swap ? vw : vh) & ~1;
-        if (!cw || !ch) return;
-
-        if (bridgeCanvas.width !== cw || bridgeCanvas.height !== ch) {
-          bridgeCanvas.width = cw;
-          bridgeCanvas.height = ch;
-        }
-
-        bridgeCtx.save();
-        bridgeCtx.clearRect(0, 0, cw, ch);
-        bridgeCtx.filter = common.buildCssFilter(filters);
-        bridgeCtx.translate(cw / 2, ch / 2);
-        if (videoRotation) bridgeCtx.rotate((videoRotation * Math.PI) / 180);
-        if (filters.mirror) bridgeCtx.scale(-1, 1);
-        bridgeCtx.drawImage(rxVideo, -vw / 2, -vh / 2, vw, vh);
-        bridgeCtx.restore();
-
-        encodingFrame = true;
-        bridgeCanvas.toBlob((blob) => {
-          encodingFrame = false;
-          if (!blob || !bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) return;
-          blob.arrayBuffer().then((buf) => {
-            if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
-              bridgeWs.send(buf);
-            }
-          }).catch(() => {});
-        }, 'image/jpeg', 0.86);
-      }, 33);
+      if (typeof rxVideo.requestVideoFrameCallback === 'function') {
+        const onFrame = () => {
+          if (!bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) return;
+          pushFrame();
+          rxVideo.requestVideoFrameCallback(onFrame);
+        };
+        rxVideo.requestVideoFrameCallback(onFrame);
+      } else {
+        bridgeTimer = setInterval(pushFrame, 33);
+      }
     };
 
     bridgeWs.onclose = () => {
@@ -373,6 +387,9 @@
           const pc = activeCall ? activeCall.peerConnection : null;
           const jitterMs = await readJitterMs(pc);
           try { conn.send({ type: 'pong', t: msg.t, jitterMs }); } catch (_) {}
+        } else if (msg.type === 'filters' && msg.filters && typeof msg.filters === 'object') {
+          filters = { ...filters, ...msg.filters };
+          applyFilters();
         } else if (msg.type === 'bye') {
           clearActiveConnection();
         }
