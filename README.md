@@ -2,22 +2,22 @@
 
 Turn any phone into a low-delay wireless **Microphone** and **Camera** for your computer (Windows, macOS, Linux) — free, peer-to-peer via WebRTC + PeerJS, zero accounts, zero stored audio or video.
 
-## Ubuntu Quick Start
+## Ubuntu Quick Start (One Command, Zero OBS)
 
 ```bash
-git clone https://github.com/4nime5h-k/phonemic-web.git && cd phonemic-web
-chmod +x scripts/setup-linux.sh && ./scripts/setup-linux.sh
-npx serve .
+git clone https://github.com/4nime5h-k/phonemic-web.git ~/.phonemic && ~/.phonemic/scripts/setup-linux.sh
 ```
 
-1. Open `http://localhost:3000/#setup`, pick **`PhoneMic_Output`**, and test the tone.
-2. Open **`Receiver`** (`/#receive`) on your computer to get your persistent 6-digit code.
-3. Open **`Sender`** (`/#send`) on your phone, enter the 6-digit code, pick **Mic**, **Cam**, or **Mic + Cam**, and tap the big button to connect.
-4. In Zoom, Google Meet, Discord, or OBS, select **`Phone Mic`** as your microphone (and **`/#receive-cam`** in OBS → Virtual Camera for video).
+This sets up **`Phone Mic`** (PipeWire/PulseAudio), **`PhoneCam`** (`v4l2loopback` at `/dev/video0`), and a background systemd user service (`usephone-bridge.service`) that feeds frames directly from the browser to `/dev/video0` — no OBS needed.
 
-To remove the Linux virtual devices anytime:
+1. Open the website (`/#setup`), pick **`PhoneMic_Output`**, and test the tone (once per computer).
+2. Open **`Receiver`** (`/#receive`) on your computer to get your persistent 6-digit code.
+3. Open **`Sender`** (`/#send`) on your phone, enter the 6-digit code, pick **Mic**, **Cam**, or **Mic + Cam**, and tap to connect.
+4. In Google Meet, Zoom, or Discord, select **`Phone Mic`** as your microphone and **`PhoneCam`** as your camera.
+
+To remove the Linux virtual devices and background bridge anytime:
 ```bash
-./scripts/uninstall-linux.sh
+~/.phonemic/scripts/uninstall-linux.sh
 ```
 
 ## Features

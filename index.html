@@ -42,6 +42,7 @@
         <div class="code" id="rcode" aria-live="polite">------</div>
         <div class="row">
           <span class="status" id="rstatus" aria-live="polite"><span class="dot"></span><span id="rtext">Waiting for phone</span></span>
+          <span class="status" id="vcamStatus" aria-live="polite"><span class="dot"></span><span id="vcamText">Checking virtual cam…</span></span>
           <button class="btn alt" id="newCodeBtn" type="button">New Code</button>
           <button class="btn danger" id="rxDisconnectBtn" type="button" style="display:none">Disconnect</button>
           <a class="btn alt" id="obsLink" href="#receive-cam" style="display:none">OBS Clean View</a>
@@ -54,7 +55,10 @@
           <div class="panel-card">
             <div class="row" style="justify-content:space-between;margin-bottom:10px">
               <h3>Camera Look</h3>
-              <button class="btn alt" id="mirrorBtn" type="button" style="height:28px;padding:0 12px;font-size:12px">Mirror: Off</button>
+              <div class="row" style="gap:6px">
+                <button class="btn alt" id="rotateBtn" type="button" style="height:28px;padding:0 12px;font-size:12px">Rotate: 0°</button>
+                <button class="btn alt" id="mirrorBtn" type="button" style="height:28px;padding:0 12px;font-size:12px">Mirror: Off</button>
+              </div>
             </div>
             <div class="seg" id="filterPresets" style="margin-bottom:10px;flex-wrap:wrap">
               <button class="on" type="button" data-fp="none">None</button>
@@ -117,6 +121,7 @@
             <div class="grid-overlay" id="gridOverlay"></div>
           </div>
           <div class="row" style="margin-top:12px">
+            <button class="btn alt" id="flipCamBtn" type="button" style="height:32px;padding:0 12px;font-size:13px">Camera: Front</button>
             <span class="small">Grid:</span>
             <div class="seg" id="gridGroup">
               <button class="on" type="button" data-grid="off">Off</button>

@@ -11,8 +11,14 @@ window.USEPHONE_CONFIG = {
     wasConnected: 'usephone_was_connected',
     grid: 'usephone_grid',
     filters: 'usephone_filters',
-    filterPreset: 'usephone_filter_preset'
+    filterPreset: 'usephone_filter_preset',
+    facing: 'usephone_facing',
+    rotation: 'usephone_rotation'
   },
+
+  BRIDGE_URL: 'http://127.0.0.1:19837',
+  BRIDGE_WS: 'ws://127.0.0.1:19837/video',
+  VIDEO_BITRATE: 2500000,
 
   PEER_OPTIONS: {
     host: '0.peerjs.com',

@@ -22,11 +22,23 @@
   const valSaturation = document.getElementById('valSaturation');
   const valWarmth = document.getElementById('valWarmth');
   const mirrorBtn = document.getElementById('mirrorBtn');
+  const rotateBtn = document.getElementById('rotateBtn');
+  const vcamStatus = document.getElementById('vcamStatus');
+  const vcamText = document.getElementById('vcamText');
 
   let peer = null;
   let activeCall = null;
   let activeConn = null;
   let retryTimer = null;
+
+  let bridgeWs = null;
+  let bridgeTimer = null;
+  let bridgeReconnectTimer = null;
+  let bridgeCanvas = null;
+  let bridgeCtx = null;
+  let encodingFrame = false;
+  let videoRotation = Number(localStorage.getItem(cfg.STORAGE_KEYS.rotation) || 0) % 360;
+  if (![0, 90, 180, 270].includes(videoRotation)) videoRotation = 0;
 
   let audioCtx = null;
   let workletNode = null;
@@ -58,12 +70,120 @@
     mirrorBtn.textContent = `Mirror: ${filters.mirror ? 'On' : 'Off'}`;
 
     const cssFilter = common.buildCssFilter(filters);
-    const cssTransform = filters.mirror ? 'scaleX(-1)' : 'none';
+    const transforms = [];
+    if (videoRotation) transforms.push(`rotate(${videoRotation}deg)`);
+    if (filters.mirror) transforms.push('scaleX(-1)');
+    const cssTransform = transforms.length ? transforms.join(' ') : 'none';
     rxVideo.style.filter = cssFilter;
     rxVideo.style.transform = cssTransform;
     obsVideo.style.filter = cssFilter;
     obsVideo.style.transform = cssTransform;
+    if (rotateBtn) rotateBtn.textContent = `Rotate: ${videoRotation}°`;
     localStorage.setItem(cfg.STORAGE_KEYS.filters, JSON.stringify(filters));
+  }
+
+  function setVcamBadge(state, text) {
+    if (!vcamStatus || !vcamText) return;
+    vcamStatus.classList.toggle('live', state === 'live');
+    vcamText.textContent = text;
+  }
+
+  async function checkBridgeStatus() {
+    if (!cfg.BRIDGE_URL) return;
+    try {
+      const res = await fetch(`${cfg.BRIDGE_URL}/status`, { mode: 'cors' });
+      if (!res.ok) throw new Error('status');
+      const data = await res.json();
+      if (data.ok) {
+        setVcamBadge(data.streaming ? 'live' : 'ready', data.streaming ? `Virtual Cam Live (${data.label || 'PhoneCam'})` : `Virtual Cam Ready (${data.label || 'PhoneCam'})`);
+      } else {
+        setVcamBadge('off', 'Virtual Cam: No /dev/video* found');
+      }
+    } catch (_) {
+      setVcamBadge('off', 'Virtual Cam: Run setup script once');
+    }
+  }
+
+  function stopBridgeStream() {
+    if (bridgeTimer) { clearInterval(bridgeTimer); bridgeTimer = null; }
+    if (bridgeReconnectTimer) { clearTimeout(bridgeReconnectTimer); bridgeReconnectTimer = null; }
+    if (bridgeWs) {
+      try { bridgeWs.close(); } catch (_) {}
+      bridgeWs = null;
+    }
+    encodingFrame = false;
+    checkBridgeStatus();
+  }
+
+  function startBridgeStream() {
+    stopBridgeStream();
+    if (!cfg.BRIDGE_WS || !rxVideo.srcObject) return;
+
+    if (!bridgeCanvas) {
+      bridgeCanvas = document.createElement('canvas');
+      bridgeCtx = bridgeCanvas.getContext('2d', { alpha: false });
+    }
+
+    try {
+      bridgeWs = new WebSocket(cfg.BRIDGE_WS);
+      bridgeWs.binaryType = 'arraybuffer';
+    } catch (_) {
+      return;
+    }
+
+    bridgeWs.onopen = () => {
+      setVcamBadge('live', 'Virtual Cam Live (PhoneCam)');
+      bridgeTimer = setInterval(() => {
+        if (!bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) return;
+        if (encodingFrame || bridgeWs.bufferedAmount > 262144) return;
+        const vw = rxVideo.videoWidth;
+        const vh = rxVideo.videoHeight;
+        if (!vw || !vh) return;
+
+        const swap = videoRotation === 90 || videoRotation === 270;
+        const cw = (swap ? vh : vw) & ~1;
+        const ch = (swap ? vw : vh) & ~1;
+        if (!cw || !ch) return;
+
+        if (bridgeCanvas.width !== cw || bridgeCanvas.height !== ch) {
+          bridgeCanvas.width = cw;
+          bridgeCanvas.height = ch;
+        }
+
+        bridgeCtx.save();
+        bridgeCtx.clearRect(0, 0, cw, ch);
+        bridgeCtx.filter = common.buildCssFilter(filters);
+        bridgeCtx.translate(cw / 2, ch / 2);
+        if (videoRotation) bridgeCtx.rotate((videoRotation * Math.PI) / 180);
+        if (filters.mirror) bridgeCtx.scale(-1, 1);
+        bridgeCtx.drawImage(rxVideo, -vw / 2, -vh / 2, vw, vh);
+        bridgeCtx.restore();
+
+        encodingFrame = true;
+        bridgeCanvas.toBlob((blob) => {
+          encodingFrame = false;
+          if (!blob || !bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) return;
+          blob.arrayBuffer().then((buf) => {
+            if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
+              bridgeWs.send(buf);
+            }
+          }).catch(() => {});
+        }, 'image/jpeg', 0.86);
+      }, 33);
+    };
+
+    bridgeWs.onclose = () => {
+      if (bridgeTimer) { clearInterval(bridgeTimer); bridgeTimer = null; }
+      bridgeWs = null;
+      if (rxVideo.srcObject) {
+        setVcamBadge('off', 'Virtual Cam: Bridge offline');
+        bridgeReconnectTimer = setTimeout(startBridgeStream, 2500);
+      } else {
+        checkBridgeStatus();
+      }
+    };
+
+    bridgeWs.onerror = () => {};
   }
 
   [rngBrightness, rngContrast, rngSaturation, rngWarmth].forEach((el) => {
@@ -80,6 +200,14 @@
     filters.mirror = !filters.mirror;
     applyFilters();
   });
+
+  if (rotateBtn) {
+    rotateBtn.addEventListener('click', () => {
+      videoRotation = (videoRotation + 90) % 360;
+      localStorage.setItem(cfg.STORAGE_KEYS.rotation, String(videoRotation));
+      applyFilters();
+    });
+  }
 
   filterPresets.addEventListener('click', (e) => {
     const b = e.target.closest('button');
@@ -182,6 +310,7 @@
   }
 
   function cleanupVideo() {
+    stopBridgeStream();
     rxVideo.srcObject = null;
     obsVideo.srcObject = null;
     rxCamBox.style.display = 'none';
@@ -285,6 +414,7 @@
           rxCamBox.style.display = 'block';
           obsLink.style.display = 'inline-flex';
           applyFilters();
+          startBridgeStream();
         } else {
           cleanupVideo();
         }
@@ -342,6 +472,7 @@
   window.addEventListener('beforeunload', teardownPeer);
 
   applyFilters();
+  checkBridgeStatus();
   if (common.currentRoute() === 'receive' || common.currentRoute() === 'receive-cam') {
     startSession(true);
   }

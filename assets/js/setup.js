@@ -41,9 +41,9 @@
     ],
     linux: [
       {
-        title: 'Run the Linux setup script',
-        desc: 'Sets up both the virtual mic (Phone Mic) and virtual camera (usephone Camera):',
-        cmd: 'chmod +x scripts/setup-linux.sh && ./scripts/setup-linux.sh'
+        title: 'Run one-command setup',
+        desc: 'Installs Phone Mic, PhoneCam (v4l2loopback), and the background camera bridge (no OBS needed):',
+        cmd: 'git clone https://github.com/4nime5h-k/phonemic-web.git ~/.phonemic && ~/.phonemic/scripts/setup-linux.sh'
       },
       {
         title: 'Set the output',
@@ -51,12 +51,12 @@
       },
       {
         title: 'Pick the mic & camera',
-        desc: 'Select “Phone Mic” as your microphone and “usephone Camera” (via OBS / #receive-cam) as your camera.'
+        desc: 'Open Receiver, connect your phone, then select “Phone Mic” and “PhoneCam” in Google Meet, Zoom, or Discord.'
       },
       {
         title: 'Undo anytime',
-        desc: 'Removes virtual devices:',
-        cmd: './scripts/uninstall-linux.sh'
+        desc: 'Removes virtual devices and stops the background bridge:',
+        cmd: '~/.phonemic/scripts/uninstall-linux.sh'
       }
     ]
   };

@@ -18,6 +18,7 @@
 
   const txCamBox = document.getElementById('txCamBox');
   const txVideo = document.getElementById('txVideo');
+  const flipCamBtn = document.getElementById('flipCamBtn');
   const gridOverlay = document.getElementById('gridOverlay');
   const gridGroup = document.getElementById('gridGroup');
   const hwControlsCard = document.getElementById('hwControlsCard');
@@ -28,6 +29,9 @@
 
   let streamType = localStorage.getItem(cfg.STORAGE_KEYS.streamType) || 'mic';
   if (!['mic', 'cam', 'both'].includes(streamType)) streamType = 'mic';
+
+  let facingMode = localStorage.getItem(cfg.STORAGE_KEYS.facing) || 'user';
+  if (facingMode !== 'user' && facingMode !== 'environment') facingMode = 'user';
 
   let gridMode = localStorage.getItem(cfg.STORAGE_KEYS.grid) || 'off';
 
@@ -209,18 +213,28 @@
     }
   }
 
+  function updateFlipUI() {
+    if (!flipCamBtn) return;
+    flipCamBtn.textContent = facingMode === 'user' ? 'Camera: Front' : 'Camera: Back';
+    txVideo.style.transform = facingMode === 'user' ? 'scaleX(-1)' : 'none';
+  }
+
   async function applySenderBitrate(pc, modeName) {
     if (!pc || typeof pc.getSenders !== 'function') return;
     const mode = cfg.AUDIO_MODES[modeName] || cfg.AUDIO_MODES.low;
     for (const sender of pc.getSenders()) {
-      if (sender.track && sender.track.kind === 'audio') {
-        try {
-          const params = sender.getParameters();
-          if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+      if (!sender.track) continue;
+      try {
+        const params = sender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+        if (sender.track.kind === 'audio') {
           params.encodings[0].maxBitrate = mode.bitrate;
-          await sender.setParameters(params);
-        } catch (_) {}
-      }
+        } else if (sender.track.kind === 'video') {
+          params.encodings[0].maxBitrate = cfg.VIDEO_BITRATE || 2500000;
+          params.encodings[0].maxFramerate = 30;
+        }
+        await sender.setParameters(params);
+      } catch (_) {}
     }
   }
 
@@ -270,6 +284,15 @@
     setLiveState(isPaused ? 'Paused' : 'Streaming');
   }
 
+  function buildVideoConstraints() {
+    return {
+      facingMode: { ideal: facingMode },
+      width: { ideal: 1920 },
+      height: { ideal: 1080 },
+      frameRate: { ideal: 30 }
+    };
+  }
+
   async function acquireMedia() {
     stopLocalStream();
     const wantAudio = streamType === 'mic' || streamType === 'both';
@@ -283,20 +306,62 @@
         noiseSuppression: true,
         autoGainControl: true
       } : false,
-      video: wantVideo ? {
-        facingMode: 'environment',
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 30 }
-      } : false
+      video: wantVideo ? buildVideoConstraints() : false
     });
 
     if (wantVideo) {
+      const vTrack = localStream.getVideoTracks()[0];
+      if (vTrack && 'contentHint' in vTrack) {
+        vTrack.contentHint = 'motion';
+      }
       txVideo.srcObject = localStream;
       txCamBox.style.display = 'block';
-      renderHardwareControls(localStream.getVideoTracks()[0]);
+      updateFlipUI();
+      renderHardwareControls(vTrack);
     }
     return localStream;
+  }
+
+  async function flipCamera() {
+    facingMode = facingMode === 'user' ? 'environment' : 'user';
+    localStorage.setItem(cfg.STORAGE_KEYS.facing, facingMode);
+    updateFlipUI();
+
+    if (!isConnected || (streamType !== 'cam' && streamType !== 'both')) return;
+
+    try {
+      const newStream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: buildVideoConstraints()
+      });
+      const newTrack = newStream.getVideoTracks()[0];
+      if (!newTrack) return;
+      if ('contentHint' in newTrack) newTrack.contentHint = 'motion';
+
+      if (mediaCall && mediaCall.peerConnection) {
+        const videoSender = mediaCall.peerConnection.getSenders().find(
+          (s) => s.track && s.track.kind === 'video'
+        );
+        if (videoSender) {
+          await videoSender.replaceTrack(newTrack);
+        }
+      }
+
+      if (localStream) {
+        for (const oldTrack of localStream.getVideoTracks()) {
+          localStream.removeTrack(oldTrack);
+          oldTrack.stop();
+        }
+        localStream.addTrack(newTrack);
+      } else {
+        localStream = newStream;
+      }
+
+      txVideo.srcObject = localStream;
+      renderHardwareControls(newTrack);
+    } catch (_) {
+      setError('Could not switch camera.');
+    }
   }
 
   async function connectSession() {
@@ -471,10 +536,15 @@
     if (isConnected) disconnectSession('', false);
   });
 
+  if (flipCamBtn) {
+    flipCamBtn.addEventListener('click', flipCamera);
+  }
+
   const savedCode = common.getSavedCode();
   if (savedCode) codeInput.value = savedCode;
   updateModeUI();
   updateStreamTypeUI();
+  updateFlipUI();
   applyGridUI();
   updateControls();
 })();
