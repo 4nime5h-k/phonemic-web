@@ -18,6 +18,7 @@ window.USEPHONE_CONFIG = {
 
   BRIDGE_URL: 'http://127.0.0.1:19837',
   BRIDGE_WS: 'ws://127.0.0.1:19837/video',
+  BRIDGE_WEBRTC_WS: 'ws://127.0.0.1:19837/webrtc',
   VIDEO_BITRATE: 4000000,
 
   PEER_OPTIONS: {

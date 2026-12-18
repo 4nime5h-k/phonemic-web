@@ -32,6 +32,8 @@
   let retryTimer = null;
 
   let bridgeWs = null;
+  let bridgePc = null;
+  let bridgeMode = 'webrtc';
   let bridgeTimer = null;
   let bridgeReader = null;
   let bridgeReconnectTimer = null;
@@ -81,6 +83,12 @@
     obsVideo.style.transform = cssTransform;
     if (rotateBtn) rotateBtn.textContent = `Rotate: ${videoRotation}°`;
     localStorage.setItem(cfg.STORAGE_KEYS.filters, JSON.stringify(filters));
+    if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN && bridgeMode === 'webrtc') {
+      try {
+        bridgeWs.send(JSON.stringify({ type: 'transform', rotation: videoRotation, mirror: filters.mirror }));
+        bridgeWs.send(JSON.stringify({ type: 'filters', filters }));
+      } catch (_) {}
+    }
   }
 
   function setVcamBadge(state, text) {
@@ -95,8 +103,15 @@
       const res = await fetch(`${cfg.BRIDGE_URL}/status`, { mode: 'cors' });
       if (!res.ok) throw new Error('status');
       const data = await res.json();
+      if (data.mode) bridgeMode = data.mode;
       if (data.ok) {
-        setVcamBadge(data.streaming ? 'live' : 'ready', data.streaming ? `Virtual Cam Live (${data.label || 'PhoneCam'})` : `Virtual Cam Ready (${data.label || 'PhoneCam'})`);
+        const suffix = data.mode === 'webrtc' ? 'HD' : 'Compat';
+        setVcamBadge(
+          data.streaming ? 'live' : 'ready',
+          data.streaming
+            ? `Virtual Cam Live (${data.label || 'PhoneCam'} · ${suffix})`
+            : `Virtual Cam Ready (${data.label || 'PhoneCam'} · ${suffix})`
+        );
       } else {
         setVcamBadge('off', 'Virtual Cam: No /dev/video* found');
       }
@@ -112,6 +127,10 @@
       bridgeReader = null;
     }
     if (bridgeReconnectTimer) { clearTimeout(bridgeReconnectTimer); bridgeReconnectTimer = null; }
+    if (bridgePc) {
+      try { bridgePc.close(); } catch (_) {}
+      bridgePc = null;
+    }
     if (bridgeWs) {
       try { bridgeWs.close(); } catch (_) {}
       bridgeWs = null;
@@ -120,12 +139,87 @@
     checkBridgeStatus();
   }
 
-  function startBridgeStream() {
+  async function startWebRtcBridge(videoTrack) {
+    try {
+      bridgeWs = new WebSocket(cfg.BRIDGE_WEBRTC_WS);
+    } catch (_) {
+      return;
+    }
+
+    bridgeWs.onopen = async () => {
+      try {
+        bridgePc = new RTCPeerConnection({ iceServers: [] });
+        const sender = bridgePc.addTrack(videoTrack, rxVideo.srcObject);
+        try {
+          const params = sender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+          params.degradationPreference = 'maintain-resolution';
+          params.encodings[0].maxBitrate = cfg.VIDEO_BITRATE || 4000000;
+          params.encodings[0].maxFramerate = 30;
+          await sender.setParameters(params);
+        } catch (_) {}
+
+        bridgePc.onicecandidate = (ev) => {
+          if (ev.candidate && bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
+            bridgeWs.send(JSON.stringify({ type: 'candidate', candidate: ev.candidate }));
+          }
+        };
+
+        bridgePc.oniceconnectionstatechange = () => {
+          if (bridgePc && (bridgePc.iceConnectionState === 'connected' || bridgePc.iceConnectionState === 'completed')) {
+            setVcamBadge('live', 'Virtual Cam Live (PhoneCam · HD)');
+          }
+        };
+
+        const offer = await bridgePc.createOffer();
+        await bridgePc.setLocalDescription(offer);
+        bridgeWs.send(JSON.stringify({ type: 'offer', sdp: offer.sdp }));
+        bridgeWs.send(JSON.stringify({ type: 'transform', rotation: videoRotation, mirror: filters.mirror }));
+        bridgeWs.send(JSON.stringify({ type: 'filters', filters }));
+      } catch (_) {}
+    };
+
+    bridgeWs.onmessage = async (ev) => {
+      if (!bridgePc || typeof ev.data !== 'string') return;
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'answer' && msg.sdp) {
+          await bridgePc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+        } else if (msg.type === 'candidate' && msg.candidate) {
+          await bridgePc.addIceCandidate(msg.candidate);
+        }
+      } catch (_) {}
+    };
+
+    bridgeWs.onclose = () => {
+      if (bridgePc) { try { bridgePc.close(); } catch (_) {} bridgePc = null; }
+      bridgeWs = null;
+      if (rxVideo.srcObject) {
+        setVcamBadge('off', 'Virtual Cam: Bridge offline');
+        bridgeReconnectTimer = setTimeout(startBridgeStream, 2500);
+      } else {
+        checkBridgeStatus();
+      }
+    };
+
+    bridgeWs.onerror = () => {};
+  }
+
+  async function startBridgeStream() {
     stopBridgeStream();
-    if (!cfg.BRIDGE_WS || !rxVideo.srcObject) return;
+    if (!rxVideo.srcObject) return;
 
     const videoTrack = rxVideo.srcObject.getVideoTracks()[0];
     if (!videoTrack) return;
+
+    await checkBridgeStatus();
+
+    if (bridgeMode === 'webrtc' && cfg.BRIDGE_WEBRTC_WS) {
+      startWebRtcBridge(videoTrack);
+      return;
+    }
+
+    if (!cfg.BRIDGE_WS) return;
 
     const useOffscreen = typeof OffscreenCanvas === 'function';
     if (!bridgeCanvas) {

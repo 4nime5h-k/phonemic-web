@@ -8,7 +8,7 @@ echo "=== usephone Linux Setup ==="
 
 # 1. Check and install required packages
 MISSING_PKGS=()
-for pkg in v4l2loopback-dkms v4l2loopback-utils ffmpeg pulseaudio-utils python3; do
+for pkg in v4l2loopback-dkms v4l2loopback-utils ffmpeg pulseaudio-utils python3 python3-gi gstreamer1.0-plugins-bad gstreamer1.0-plugins-good gstreamer1.0-libav gir1.2-gst-plugins-bad-1.0; do
   if ! dpkg -s "$pkg" >/dev/null 2>&1; then
     MISSING_PKGS+=("$pkg")
   fi
