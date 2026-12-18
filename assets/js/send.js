@@ -284,13 +284,29 @@
     setLiveState(isPaused ? 'Paused' : 'Streaming');
   }
 
-  function buildVideoConstraints() {
+  function buildVideoConstraints(exact) {
     return {
-      facingMode: { ideal: facingMode },
+      facingMode: exact ? { exact: facingMode } : { ideal: facingMode },
       width: { ideal: 1920 },
       height: { ideal: 1080 },
       frameRate: { ideal: 30 }
     };
+  }
+
+  async function acquireVideoTrack() {
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: buildVideoConstraints(true)
+      });
+      return s.getVideoTracks()[0];
+    } catch (_) {
+      const s = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: buildVideoConstraints(false)
+      });
+      return s.getVideoTracks()[0];
+    }
   }
 
   async function acquireMedia() {
@@ -306,7 +322,7 @@
         noiseSuppression: true,
         autoGainControl: true
       } : false,
-      video: wantVideo ? buildVideoConstraints() : false
+      video: wantVideo ? buildVideoConstraints(false) : false
     });
 
     if (wantVideo) {
@@ -323,43 +339,47 @@
   }
 
   async function flipCamera() {
+    const prevFacing = facingMode;
     facingMode = facingMode === 'user' ? 'environment' : 'user';
     localStorage.setItem(cfg.STORAGE_KEYS.facing, facingMode);
-    updateFlipUI();
 
-    if (!isConnected || (streamType !== 'cam' && streamType !== 'both')) return;
+    if (!isConnected || (streamType !== 'cam' && streamType !== 'both')) {
+      updateFlipUI();
+      return;
+    }
+
+    // Stop the active camera track BEFORE opening the other camera (Android locks hardware otherwise)
+    if (localStream) {
+      for (const oldTrack of localStream.getVideoTracks()) {
+        localStream.removeTrack(oldTrack);
+        oldTrack.stop();
+      }
+    }
 
     try {
-      const newStream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: buildVideoConstraints()
-      });
-      const newTrack = newStream.getVideoTracks()[0];
-      if (!newTrack) return;
+      const newTrack = await acquireVideoTrack();
+      if (!newTrack) throw new Error('no track');
       if ('contentHint' in newTrack) newTrack.contentHint = 'motion';
 
       if (mediaCall && mediaCall.peerConnection) {
         const videoSender = mediaCall.peerConnection.getSenders().find(
-          (s) => s.track && s.track.kind === 'video'
+          (s) => !s.track || s.track.kind === 'video'
         );
         if (videoSender) {
           await videoSender.replaceTrack(newTrack);
         }
       }
 
-      if (localStream) {
-        for (const oldTrack of localStream.getVideoTracks()) {
-          localStream.removeTrack(oldTrack);
-          oldTrack.stop();
-        }
-        localStream.addTrack(newTrack);
-      } else {
-        localStream = newStream;
-      }
-
+      if (!localStream) localStream = new MediaStream();
+      localStream.addTrack(newTrack);
       txVideo.srcObject = localStream;
+      updateFlipUI();
       renderHardwareControls(newTrack);
+      setError('');
     } catch (_) {
+      facingMode = prevFacing;
+      localStorage.setItem(cfg.STORAGE_KEYS.facing, facingMode);
+      updateFlipUI();
       setError('Could not switch camera.');
     }
   }
