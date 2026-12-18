@@ -33,6 +33,7 @@
 
   let bridgeWs = null;
   let bridgeTimer = null;
+  let bridgeReader = null;
   let bridgeReconnectTimer = null;
   let bridgeCanvas = null;
   let bridgeCtx = null;
@@ -106,6 +107,10 @@
 
   function stopBridgeStream() {
     if (bridgeTimer) { clearInterval(bridgeTimer); bridgeTimer = null; }
+    if (bridgeReader) {
+      try { bridgeReader.cancel(); } catch (_) {}
+      bridgeReader = null;
+    }
     if (bridgeReconnectTimer) { clearTimeout(bridgeReconnectTimer); bridgeReconnectTimer = null; }
     if (bridgeWs) {
       try { bridgeWs.close(); } catch (_) {}
@@ -119,8 +124,12 @@
     stopBridgeStream();
     if (!cfg.BRIDGE_WS || !rxVideo.srcObject) return;
 
+    const videoTrack = rxVideo.srcObject.getVideoTracks()[0];
+    if (!videoTrack) return;
+
+    const useOffscreen = typeof OffscreenCanvas === 'function';
     if (!bridgeCanvas) {
-      bridgeCanvas = document.createElement('canvas');
+      bridgeCanvas = useOffscreen ? new OffscreenCanvas(1280, 720) : document.createElement('canvas');
       bridgeCanvas.width = 1280;
       bridgeCanvas.height = 720;
       bridgeCtx = bridgeCanvas.getContext('2d', { alpha: false });
@@ -133,11 +142,9 @@
       return;
     }
 
-    const pushFrame = () => {
+    const drawAndEncode = (src, vw, vh) => {
       if (!bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) return;
       if (encodingFrame || bridgeWs.bufferedAmount > 262144) return;
-      const vw = rxVideo.videoWidth;
-      const vh = rxVideo.videoHeight;
       if (!vw || !vh) return;
 
       const cw = 1280;
@@ -157,37 +164,65 @@
       bridgeCtx.translate(cw / 2, ch / 2);
       if (videoRotation) bridgeCtx.rotate((videoRotation * Math.PI) / 180);
       if (filters.mirror) bridgeCtx.scale(-1, 1);
-      bridgeCtx.drawImage(rxVideo, -drawW / 2, -drawH / 2, drawW, drawH);
+      bridgeCtx.drawImage(src, -drawW / 2, -drawH / 2, drawW, drawH);
       bridgeCtx.restore();
 
       encodingFrame = true;
-      bridgeCanvas.toBlob((blob) => {
+      const toBlobPromise = useOffscreen
+        ? bridgeCanvas.convertToBlob({ type: 'image/jpeg', quality: 0.85 })
+        : new Promise((resolve) => bridgeCanvas.toBlob(resolve, 'image/jpeg', 0.85));
+
+      toBlobPromise.then((blob) => {
         encodingFrame = false;
         if (!blob || !bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) return;
-        blob.arrayBuffer().then((buf) => {
+        return blob.arrayBuffer().then((buf) => {
           if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
             bridgeWs.send(buf);
           }
-        }).catch(() => {});
-      }, 'image/jpeg', 0.88);
+        });
+      }).catch(() => { encodingFrame = false; });
     };
 
-    bridgeWs.onopen = () => {
+    bridgeWs.onopen = async () => {
       setVcamBadge('live', 'Virtual Cam Live (PhoneCam)');
+
+      // MediaStreamTrackProcessor keeps running at full 30fps even when tab is behind Google Meet
+      if (typeof MediaStreamTrackProcessor === 'function') {
+        try {
+          const processor = new MediaStreamTrackProcessor({ track: videoTrack });
+          bridgeReader = processor.readable.getReader();
+          while (bridgeWs && bridgeWs.readyState === WebSocket.OPEN && bridgeReader) {
+            const { value: frame, done } = await bridgeReader.read();
+            if (done || !frame) break;
+            try {
+              const vw = frame.displayWidth || frame.codedWidth;
+              const vh = frame.displayHeight || frame.codedHeight;
+              drawAndEncode(frame, vw, vh);
+            } finally {
+              frame.close();
+            }
+          }
+        } catch (_) {}
+        return;
+      }
+
       if (typeof rxVideo.requestVideoFrameCallback === 'function') {
         const onFrame = () => {
           if (!bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) return;
-          pushFrame();
+          drawAndEncode(rxVideo, rxVideo.videoWidth, rxVideo.videoHeight);
           rxVideo.requestVideoFrameCallback(onFrame);
         };
         rxVideo.requestVideoFrameCallback(onFrame);
       } else {
-        bridgeTimer = setInterval(pushFrame, 33);
+        bridgeTimer = setInterval(() => {
+          drawAndEncode(rxVideo, rxVideo.videoWidth, rxVideo.videoHeight);
+        }, 33);
       }
     };
 
     bridgeWs.onclose = () => {
       if (bridgeTimer) { clearInterval(bridgeTimer); bridgeTimer = null; }
+      if (bridgeReader) { try { bridgeReader.cancel(); } catch (_) {} bridgeReader = null; }
       bridgeWs = null;
       if (rxVideo.srcObject) {
         setVcamBadge('off', 'Virtual Cam: Bridge offline');

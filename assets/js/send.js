@@ -125,12 +125,23 @@
       (txSettingsDrawer && txSettingsDrawer.classList.contains('open'));
   }
 
+  function isFullscreen() {
+    return document.fullscreenElement === txPreviewBox || (txPreviewBox && txPreviewBox.classList.contains('cam-fs'));
+  }
+
   function scheduleHudHide() {
     if (hudTimer) clearTimeout(hudTimer);
     if (!txHud) return;
+    if (isFullscreen()) return; // Keep camera app UI visible in fullscreen like a real camera app
     hudTimer = setTimeout(() => {
       if (!anyDrawerOpen()) txHud.classList.remove('visible');
     }, 4000);
+  }
+
+  function updateFsBtn() {
+    if (!txFsBtn) return;
+    txFsBtn.textContent = isFullscreen() ? '✕' : '⛶';
+    txFsBtn.setAttribute('aria-label', isFullscreen() ? 'Exit fullscreen' : 'Fullscreen');
   }
 
   function showHud() {
@@ -735,8 +746,7 @@
   if (txFsBtn) {
     txFsBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const inFs = document.fullscreenElement === txPreviewBox || txPreviewBox.classList.contains('cam-fs');
-      if (inFs) {
+      if (isFullscreen()) {
         txPreviewBox.classList.remove('cam-fs');
         if (document.fullscreenElement === txPreviewBox) {
           try { await document.exitFullscreen(); } catch (_) {}
@@ -751,8 +761,15 @@
         } catch (_) {
           txPreviewBox.classList.add('cam-fs');
         }
+        showHud();
       }
+      updateFsBtn();
       scheduleHudHide();
+    });
+    document.addEventListener('fullscreenchange', () => {
+      updateFsBtn();
+      if (isFullscreen()) showHud();
+      else scheduleHudHide();
     });
   }
   document.querySelectorAll('[data-close-drawer]').forEach((btn) => {
