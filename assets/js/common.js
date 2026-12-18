@@ -6,6 +6,29 @@
   }
 
   const cfg = window.USEPHONE_CONFIG;
+  const VIEWS = ['home', 'receive', 'send', 'setup', 'receive-cam'];
+
+  function currentRoute() {
+    const h = (location.hash || '#home').slice(1);
+    return VIEWS.indexOf(h) >= 0 ? h : 'home';
+  }
+
+  function applyRoute() {
+    const view = currentRoute();
+    VIEWS.forEach((v) => {
+      const el = document.getElementById('v-' + v);
+      if (el) el.classList.toggle('on', v === view);
+    });
+    document.querySelectorAll('#links a').forEach((a) => {
+      a.classList.toggle('on', a.dataset.v === view);
+    });
+    document.body.classList.toggle('obs-mode', view === 'receive-cam');
+    window.scrollTo(0, 0);
+    window.dispatchEvent(new CustomEvent('usephone:route', { detail: view }));
+  }
+
+  window.addEventListener('hashchange', applyRoute);
+  window.addEventListener('DOMContentLoaded', applyRoute);
 
   function generateCode() {
     const arr = new Uint32Array(1);
@@ -35,20 +58,18 @@
     return code;
   }
 
+  function peerIdFromCode(code) {
+    return cfg.PEER_PREFIX + code;
+  }
+
   function getSavedSinkId() {
     return localStorage.getItem(cfg.STORAGE_KEYS.sinkId) || '';
   }
 
-  function getSavedSinkLabel() {
-    return localStorage.getItem(cfg.STORAGE_KEYS.sinkLabel) || 'Default output';
-  }
-
   function saveSink(id, label) {
     localStorage.setItem(cfg.STORAGE_KEYS.sinkId, id || '');
-    localStorage.setItem(cfg.STORAGE_KEYS.sinkLabel, label || 'Default output');
-    window.dispatchEvent(new CustomEvent('usephone:sink-changed', {
-      detail: { id: id || '', label: label || 'Default output' }
-    }));
+    localStorage.setItem(cfg.STORAGE_KEYS.sinkLabel, label || '');
+    window.dispatchEvent(new CustomEvent('usephone:sink-changed', { detail: id || '' }));
   }
 
   function detectOS() {
@@ -62,8 +83,8 @@
     return 'linux';
   }
 
-  // Strictly scopes Opus tuning to the m=audio section so m=video is untouched
-  function mungeAudioSdp(sdp, opts) {
+  // Strictly modifies ONLY m=audio and leaves m=video untouched
+  function mungeOpusSdp(sdp, opts) {
     const ptime = (opts && opts.ptime) || 10;
     const bitrate = (opts && opts.bitrate) || 64000;
     const lines = sdp.split('\r\n');
@@ -136,15 +157,16 @@
   }
 
   window.UsephoneCommon = {
+    currentRoute,
     generateCode,
     getSavedCode,
     saveCode,
     getOrCreateCode,
+    peerIdFromCode,
     getSavedSinkId,
-    getSavedSinkLabel,
     saveSink,
     detectOS,
-    mungeAudioSdp,
+    mungeOpusSdp,
     buildCssFilter
   };
 })();

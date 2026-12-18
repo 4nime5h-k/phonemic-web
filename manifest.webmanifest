@@ -1,13 +1,13 @@
 {
   "name": "usephone",
   "short_name": "usephone",
-  "description": "Turn any phone into a wireless Mic, Camera, and Extended Display.",
-  "start_url": "/app.html",
+  "description": "Turn any phone into a low-delay wireless microphone and camera for your computer.",
+  "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#121211",
-  "theme_color": "#121211",
+  "background_color": "#fafaf8",
+  "theme_color": "#fafaf8",
   "icons": [
     {
       "src": "/icons/icon-192.png",

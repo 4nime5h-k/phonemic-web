@@ -1,16 +1,15 @@
-const CACHE_NAME = 'usephone-web-v1';
+const CACHE_NAME = 'usephone-v1';
 const APP_SHELL = [
   '/',
   '/index.html',
-  '/app.html',
-  '/receive-cam.html',
   '/manifest.webmanifest',
   '/assets/css/style.css',
   '/assets/js/config.js',
   '/assets/js/common.js',
-  '/assets/js/signaling.js',
+  '/assets/js/receive.js',
+  '/assets/js/send.js',
+  '/assets/js/setup.js',
   '/assets/js/audio-worklet.js',
-  '/assets/js/app.js',
   '/icons/icon.svg',
   '/icons/icon-192.png',
   '/icons/icon-512.png'

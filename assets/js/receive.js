@@ -1,0 +1,348 @@
+(function () {
+  const cfg = window.USEPHONE_CONFIG;
+  const common = window.UsephoneCommon;
+
+  const codeDisplay = document.getElementById('rcode');
+  const statusWrap = document.getElementById('rstatus');
+  const statusText = document.getElementById('rtext');
+  const newCodeBtn = document.getElementById('newCodeBtn');
+  const rxDisconnectBtn = document.getElementById('rxDisconnectBtn');
+  const obsLink = document.getElementById('obsLink');
+  const rxCamBox = document.getElementById('rxCamBox');
+  const rxVideo = document.getElementById('rxVideo');
+  const obsVideo = document.getElementById('obsVideo');
+
+  const filterPresets = document.getElementById('filterPresets');
+  const rngBrightness = document.getElementById('rngBrightness');
+  const rngContrast = document.getElementById('rngContrast');
+  const rngSaturation = document.getElementById('rngSaturation');
+  const rngWarmth = document.getElementById('rngWarmth');
+  const valBrightness = document.getElementById('valBrightness');
+  const valContrast = document.getElementById('valContrast');
+  const valSaturation = document.getElementById('valSaturation');
+  const valWarmth = document.getElementById('valWarmth');
+  const mirrorBtn = document.getElementById('mirrorBtn');
+
+  let peer = null;
+  let activeCall = null;
+  let activeConn = null;
+  let retryTimer = null;
+
+  let audioCtx = null;
+  let workletNode = null;
+  let sourceNode = null;
+  let hiddenAudio = null;
+  let currentMode = localStorage.getItem(cfg.STORAGE_KEYS.audioMode) || 'low';
+  let lastJitterDelay = 0;
+  let lastJitterCount = 0;
+
+  let filters = (() => {
+    try {
+      return JSON.parse(localStorage.getItem(cfg.STORAGE_KEYS.filters) || 'null') || {
+        brightness: 100, contrast: 100, saturation: 100, warmth: 0, mirror: false
+      };
+    } catch (_) {
+      return { brightness: 100, contrast: 100, saturation: 100, warmth: 0, mirror: false };
+    }
+  })();
+
+  function applyFilters() {
+    rngBrightness.value = filters.brightness;
+    rngContrast.value = filters.contrast;
+    rngSaturation.value = filters.saturation;
+    rngWarmth.value = filters.warmth;
+    valBrightness.textContent = `${filters.brightness}%`;
+    valContrast.textContent = `${filters.contrast}%`;
+    valSaturation.textContent = `${filters.saturation}%`;
+    valWarmth.textContent = `${filters.warmth}%`;
+    mirrorBtn.textContent = `Mirror: ${filters.mirror ? 'On' : 'Off'}`;
+
+    const cssFilter = common.buildCssFilter(filters);
+    const cssTransform = filters.mirror ? 'scaleX(-1)' : 'none';
+    rxVideo.style.filter = cssFilter;
+    rxVideo.style.transform = cssTransform;
+    obsVideo.style.filter = cssFilter;
+    obsVideo.style.transform = cssTransform;
+    localStorage.setItem(cfg.STORAGE_KEYS.filters, JSON.stringify(filters));
+  }
+
+  [rngBrightness, rngContrast, rngSaturation, rngWarmth].forEach((el) => {
+    el.addEventListener('input', () => {
+      filters.brightness = Number(rngBrightness.value);
+      filters.contrast = Number(rngContrast.value);
+      filters.saturation = Number(rngSaturation.value);
+      filters.warmth = Number(rngWarmth.value);
+      applyFilters();
+    });
+  });
+
+  mirrorBtn.addEventListener('click', () => {
+    filters.mirror = !filters.mirror;
+    applyFilters();
+  });
+
+  filterPresets.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    const fp = cfg.FILTER_PRESETS[b.dataset.fp];
+    if (!fp) return;
+    filterPresets.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+    filters = { ...filters, ...fp };
+    applyFilters();
+  });
+
+  function setStatus(connected) {
+    statusWrap.classList.toggle('live', connected);
+    statusText.textContent = connected ? 'Phone connected' : 'Waiting for phone';
+    rxDisconnectBtn.style.display = connected ? 'inline-flex' : 'none';
+  }
+
+  function applyJitterTarget(pc, modeName) {
+    if (!pc || typeof pc.getReceivers !== 'function') return;
+    const mode = cfg.AUDIO_MODES[modeName] || cfg.AUDIO_MODES.low;
+    for (const receiver of pc.getReceivers()) {
+      if (receiver.track && receiver.track.kind === 'audio') {
+        if ('jitterBufferTarget' in receiver) {
+          try { receiver.jitterBufferTarget = mode.jitterTargetMs; } catch (_) {}
+        }
+        if ('playoutDelayHint' in receiver) {
+          try { receiver.playoutDelayHint = mode.playoutDelayHint; } catch (_) {}
+        }
+      }
+    }
+  }
+
+  async function readJitterMs(pc) {
+    if (!pc || typeof pc.getStats !== 'function') return null;
+    try {
+      const stats = await pc.getStats();
+      for (const report of stats.values()) {
+        if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+          const d = report.jitterBufferDelay || 0;
+          const c = report.jitterBufferEmittedCount || 0;
+          const deltaC = c - lastJitterCount;
+          const deltaD = d - lastJitterDelay;
+          lastJitterDelay = d;
+          lastJitterCount = c;
+          if (deltaC > 0) return Math.round((deltaD / deltaC) * 1000);
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  async function setupAudioPipeline(stream) {
+    cleanupAudio();
+    if (stream.getAudioTracks().length === 0) return;
+
+    // Keep Chromium's WebRTC audio pipeline active
+    hiddenAudio = document.createElement('audio');
+    hiddenAudio.srcObject = stream;
+    hiddenAudio.muted = true;
+    hiddenAudio.playsInline = true;
+    hiddenAudio.play().catch(() => {});
+
+    try {
+      audioCtx = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
+    } catch (_) {
+      audioCtx = new AudioContext({ latencyHint: 'interactive' });
+    }
+
+    const sinkId = common.getSavedSinkId();
+    if (sinkId && typeof audioCtx.setSinkId === 'function') {
+      try { await audioCtx.setSinkId(sinkId); } catch (_) {}
+    }
+
+    await audioCtx.audioWorklet.addModule('/assets/js/audio-worklet.js');
+    sourceNode = audioCtx.createMediaStreamSource(stream);
+    workletNode = new AudioWorkletNode(audioCtx, 'passthrough-processor', {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [2]
+    });
+
+    sourceNode.connect(workletNode);
+    workletNode.connect(audioCtx.destination);
+
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+  }
+
+  function cleanupAudio() {
+    if (sourceNode) { try { sourceNode.disconnect(); } catch (_) {} sourceNode = null; }
+    if (workletNode) { try { workletNode.disconnect(); } catch (_) {} workletNode = null; }
+    if (audioCtx) { try { audioCtx.close(); } catch (_) {} audioCtx = null; }
+    if (hiddenAudio) {
+      try { hiddenAudio.pause(); hiddenAudio.srcObject = null; } catch (_) {}
+      hiddenAudio = null;
+    }
+    lastJitterDelay = 0;
+    lastJitterCount = 0;
+  }
+
+  function cleanupVideo() {
+    rxVideo.srcObject = null;
+    obsVideo.srcObject = null;
+    rxCamBox.style.display = 'none';
+    obsLink.style.display = 'none';
+  }
+
+  function clearActiveConnection() {
+    cleanupAudio();
+    cleanupVideo();
+    if (activeCall) { try { activeCall.close(); } catch (_) {} activeCall = null; }
+    if (activeConn) { try { activeConn.close(); } catch (_) {} activeConn = null; }
+    setStatus(false);
+  }
+
+  function teardownPeer() {
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    clearActiveConnection();
+    if (peer) { try { peer.destroy(); } catch (_) {} peer = null; }
+  }
+
+  function startSession(allowRetry) {
+    teardownPeer();
+    const code = common.getOrCreateCode();
+    codeDisplay.textContent = code;
+
+    peer = new Peer(common.peerIdFromCode(code), cfg.PEER_OPTIONS);
+
+    peer.on('error', (err) => {
+      if (err && err.type === 'unavailable-id') {
+        if (allowRetry) {
+          retryTimer = setTimeout(() => startSession(false), 1200);
+        } else {
+          common.saveCode(common.generateCode());
+          startSession(false);
+        }
+      }
+    });
+
+    peer.on('connection', (conn) => {
+      if (activeConn && activeConn.open) {
+        conn.on('open', () => {
+          try { conn.send({ type: 'busy' }); } catch (_) {}
+          setTimeout(() => { try { conn.close(); } catch (_) {} }, 50);
+        });
+        return;
+      }
+
+      activeConn = conn;
+
+      conn.on('data', async (msg) => {
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'mute' && workletNode) {
+          workletNode.port.postMessage({ type: 'mute', muted: Boolean(msg.muted) });
+        } else if (msg.type === 'mode' && cfg.AUDIO_MODES[msg.mode]) {
+          currentMode = msg.mode;
+          if (activeCall && activeCall.peerConnection) {
+            applyJitterTarget(activeCall.peerConnection, currentMode);
+          }
+        } else if (msg.type === 'ping') {
+          const pc = activeCall ? activeCall.peerConnection : null;
+          const jitterMs = await readJitterMs(pc);
+          try { conn.send({ type: 'pong', t: msg.t, jitterMs }); } catch (_) {}
+        } else if (msg.type === 'bye') {
+          clearActiveConnection();
+        }
+      });
+
+      conn.on('close', () => {
+        if (activeConn === conn) {
+          clearActiveConnection();
+        }
+      });
+    });
+
+    peer.on('call', (call) => {
+      if (activeCall) {
+        try { activeCall.close(); } catch (_) {}
+      }
+
+      activeCall = call;
+      const modeCfg = cfg.AUDIO_MODES[currentMode] || cfg.AUDIO_MODES.low;
+      call.answer(null, {
+        sdpTransform: (sdp) => common.mungeOpusSdp(sdp, modeCfg)
+      });
+
+      if (call.peerConnection) {
+        applyJitterTarget(call.peerConnection, currentMode);
+      }
+
+      call.on('stream', (remoteStream) => {
+        setStatus(true);
+        if (remoteStream.getAudioTracks().length > 0) {
+          setupAudioPipeline(remoteStream);
+        } else {
+          cleanupAudio();
+        }
+
+        if (remoteStream.getVideoTracks().length > 0) {
+          rxVideo.srcObject = remoteStream;
+          obsVideo.srcObject = remoteStream;
+          rxCamBox.style.display = 'block';
+          obsLink.style.display = 'inline-flex';
+          applyFilters();
+        } else {
+          cleanupVideo();
+        }
+
+        if (call.peerConnection) {
+          applyJitterTarget(call.peerConnection, currentMode);
+        }
+      });
+
+      call.on('close', () => {
+        if (activeCall === call) {
+          clearActiveConnection();
+        }
+      });
+
+      call.on('error', () => {
+        if (activeCall === call) {
+          clearActiveConnection();
+        }
+      });
+    });
+  }
+
+  newCodeBtn.addEventListener('click', () => {
+    common.saveCode(common.generateCode());
+    startSession(false);
+  });
+
+  rxDisconnectBtn.addEventListener('click', () => {
+    if (activeConn && activeConn.open) {
+      try { activeConn.send({ type: 'bye' }); } catch (_) {}
+    }
+    common.saveCode(common.generateCode());
+    startSession(false);
+  });
+
+  window.addEventListener('usephone:sink-changed', async (e) => {
+    if (audioCtx && typeof audioCtx.setSinkId === 'function') {
+      try { await audioCtx.setSinkId(e.detail || ''); } catch (_) {}
+    }
+  });
+
+  window.addEventListener('usephone:route', (e) => {
+    if ((e.detail === 'receive' || e.detail === 'receive-cam') && !peer) {
+      startSession(true);
+    }
+  });
+
+  document.addEventListener('click', () => {
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+  });
+
+  window.addEventListener('beforeunload', teardownPeer);
+
+  applyFilters();
+  if (common.currentRoute() === 'receive' || common.currentRoute() === 'receive-cam') {
+    startSession(true);
+  }
+})();

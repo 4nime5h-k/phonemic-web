@@ -1,0 +1,480 @@
+(function () {
+  const cfg = window.USEPHONE_CONFIG;
+  const common = window.UsephoneCommon;
+
+  const idleBox = document.getElementById('s-idle');
+  const liveBox = document.getElementById('s-live');
+  const codeInput = document.getElementById('scode');
+  const errText = document.getElementById('serr');
+  const liveLabel = document.getElementById('slabel');
+  const delayText = document.getElementById('sdelay');
+  const micWrap = document.getElementById('mw');
+  const ringEl = document.getElementById('ring');
+  const micBtn = document.getElementById('mic');
+  const micLabel = document.getElementById('mlabel');
+  const modesWrap = document.getElementById('modes');
+  const streamTypesWrap = document.getElementById('streamTypes');
+  const disconnectBtn = document.getElementById('disconnectBtn');
+
+  const txCamBox = document.getElementById('txCamBox');
+  const txVideo = document.getElementById('txVideo');
+  const gridOverlay = document.getElementById('gridOverlay');
+  const gridGroup = document.getElementById('gridGroup');
+  const hwControlsCard = document.getElementById('hwControlsCard');
+  const hwControlsContainer = document.getElementById('hwControlsContainer');
+
+  let currentMode = localStorage.getItem(cfg.STORAGE_KEYS.audioMode) || 'low';
+  if (!cfg.AUDIO_MODES[currentMode]) currentMode = 'low';
+
+  let streamType = localStorage.getItem(cfg.STORAGE_KEYS.streamType) || 'mic';
+  if (!['mic', 'cam', 'both'].includes(streamType)) streamType = 'mic';
+
+  let gridMode = localStorage.getItem(cfg.STORAGE_KEYS.grid) || 'off';
+
+  let isConnected = false;
+  let isPaused = false;
+  let peer = null;
+  let dataConn = null;
+  let mediaCall = null;
+  let localStream = null;
+  let pingTimer = null;
+  let ringTimer = null;
+  let wakeLock = null;
+
+  function updateModeUI() {
+    modesWrap.querySelectorAll('button').forEach((btn) => {
+      btn.classList.toggle('on', btn.dataset.mode === currentMode);
+    });
+  }
+
+  function updateStreamTypeUI() {
+    streamTypesWrap.querySelectorAll('button').forEach((btn) => {
+      btn.classList.toggle('on', btn.dataset.stype === streamType);
+    });
+  }
+
+  function applyGridUI() {
+    gridOverlay.className = 'grid-overlay' + (gridMode === 'off' ? '' : ` ${gridMode}`);
+    gridGroup.querySelectorAll('button').forEach((b) => {
+      b.classList.toggle('on', b.dataset.grid === gridMode);
+    });
+    localStorage.setItem(cfg.STORAGE_KEYS.grid, gridMode);
+  }
+
+  gridGroup.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    gridMode = b.dataset.grid;
+    applyGridUI();
+  });
+
+  function setError(msg) {
+    errText.textContent = msg || '';
+  }
+
+  function setLiveState(label, delayMs) {
+    liveLabel.textContent = label;
+    if (typeof delayMs === 'number' && !Number.isNaN(delayMs)) {
+      delayText.textContent = `${Math.max(1, Math.round(delayMs))} ms delay`;
+    }
+  }
+
+  function updateControls() {
+    idleBox.style.display = isConnected ? 'none' : 'block';
+    liveBox.style.display = isConnected ? 'block' : 'none';
+    micBtn.classList.toggle('live', isConnected && !isPaused);
+    micBtn.classList.toggle('muted', isConnected && isPaused);
+    micWrap.classList.toggle('live', isConnected && !isPaused);
+
+    if (!isConnected) {
+      micBtn.setAttribute('aria-label', 'Connect');
+      micLabel.textContent = 'Tap to connect';
+    } else if (isPaused) {
+      micBtn.setAttribute('aria-label', 'Resume');
+      micLabel.textContent = 'Paused · Tap to resume';
+    } else {
+      micBtn.setAttribute('aria-label', 'Pause');
+      micLabel.textContent = streamType === 'cam' ? 'Streaming camera' : 'Tap to pause mic';
+    }
+
+    disconnectBtn.style.display = isConnected ? 'inline-flex' : 'none';
+  }
+
+  function renderHardwareControls(videoTrack) {
+    hwControlsContainer.innerHTML = '';
+    if (!videoTrack || typeof videoTrack.getCapabilities !== 'function') {
+      hwControlsCard.style.display = 'none';
+      return;
+    }
+
+    const caps = videoTrack.getCapabilities();
+    const settings = videoTrack.getSettings ? videoTrack.getSettings() : {};
+    const fields = [];
+
+    const sliders = [
+      { key: 'zoom', label: 'Zoom' },
+      { key: 'exposureCompensation', label: 'Exposure' },
+      { key: 'iso', label: 'ISO' },
+      { key: 'exposureTime', label: 'Shutter' },
+      { key: 'colorTemperature', label: 'Warmth (K)' }
+    ];
+
+    for (const s of sliders) {
+      const c = caps[s.key];
+      if (c && typeof c.min === 'number' && typeof c.max === 'number' && c.max > c.min) {
+        fields.push({
+          type: 'range',
+          key: s.key,
+          label: s.label,
+          min: c.min,
+          max: c.max,
+          step: c.step || 1,
+          val: settings[s.key] != null ? settings[s.key] : c.min
+        });
+      }
+    }
+
+    if (Array.isArray(caps.focusMode) && caps.focusMode.length > 0) {
+      fields.push({
+        type: 'select',
+        key: 'focusMode',
+        label: 'Focus',
+        options: caps.focusMode,
+        val: settings.focusMode || caps.focusMode[0]
+      });
+    }
+
+    if (fields.length === 0) {
+      hwControlsCard.style.display = 'none';
+      return;
+    }
+
+    hwControlsCard.style.display = 'block';
+    for (const f of fields) {
+      const row = document.createElement('div');
+      row.className = 'slider-row';
+      if (f.type === 'range') {
+        row.innerHTML = `<span>${f.label}</span><input type="range" min="${f.min}" max="${f.max}" step="${f.step}" value="${f.val}"><span>${f.val}</span>`;
+        const inp = row.querySelector('input');
+        const valEl = row.querySelectorAll('span')[1];
+        inp.addEventListener('input', async () => {
+          const num = Number(inp.value);
+          valEl.textContent = String(num);
+          try {
+            await videoTrack.applyConstraints({ advanced: [{ [f.key]: num }] });
+          } catch (_) {}
+        });
+      } else {
+        const opts = f.options.map((o) => `<option value="${o}" ${o === f.val ? 'selected' : ''}>${o}</option>`).join('');
+        row.innerHTML = `<span>${f.label}</span><select>${opts}</select><span></span>`;
+        const sel = row.querySelector('select');
+        sel.addEventListener('change', async () => {
+          try {
+            await videoTrack.applyConstraints({ advanced: [{ [f.key]: sel.value }] });
+          } catch (_) {}
+        });
+      }
+      hwControlsContainer.appendChild(row);
+    }
+  }
+
+  function startRingPulse() {
+    stopRingPulse();
+    ringTimer = setInterval(() => {
+      if (!isConnected || isPaused) {
+        ringEl.style.transform = 'scale(1)';
+        return;
+      }
+      ringEl.style.transform = `scale(${1 + Math.random() * 0.28})`;
+    }, 160);
+  }
+
+  function stopRingPulse() {
+    if (ringTimer) { clearInterval(ringTimer); ringTimer = null; }
+    ringEl.style.transform = 'scale(1)';
+  }
+
+  async function requestWakeLock() {
+    if (!('wakeLock' in navigator)) return;
+    try {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } catch (_) {}
+  }
+
+  async function releaseWakeLock() {
+    if (wakeLock) {
+      try { await wakeLock.release(); } catch (_) {}
+      wakeLock = null;
+    }
+  }
+
+  async function applySenderBitrate(pc, modeName) {
+    if (!pc || typeof pc.getSenders !== 'function') return;
+    const mode = cfg.AUDIO_MODES[modeName] || cfg.AUDIO_MODES.low;
+    for (const sender of pc.getSenders()) {
+      if (sender.track && sender.track.kind === 'audio') {
+        try {
+          const params = sender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+          params.encodings[0].maxBitrate = mode.bitrate;
+          await sender.setParameters(params);
+        } catch (_) {}
+      }
+    }
+  }
+
+  function stopLocalStream() {
+    if (localStream) {
+      for (const track of localStream.getTracks()) track.stop();
+      localStream = null;
+    }
+    txVideo.srcObject = null;
+    txCamBox.style.display = 'none';
+    hwControlsCard.style.display = 'none';
+  }
+
+  function disconnectSession(errorMsg, explicitDisconnect) {
+    stopRingPulse();
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    if (explicitDisconnect && dataConn && dataConn.open) {
+      try { dataConn.send({ type: 'bye' }); } catch (_) {}
+    }
+    if (mediaCall) { try { mediaCall.close(); } catch (_) {} mediaCall = null; }
+    if (dataConn) { try { dataConn.close(); } catch (_) {} dataConn = null; }
+    if (peer) { try { peer.destroy(); } catch (_) {} peer = null; }
+    stopLocalStream();
+    releaseWakeLock();
+
+    if (explicitDisconnect) {
+      localStorage.setItem(cfg.STORAGE_KEYS.wasConnected, '0');
+    }
+
+    isConnected = false;
+    isPaused = false;
+    delayText.textContent = '-- ms delay';
+    updateControls();
+    setError(errorMsg || '');
+  }
+
+  function togglePause() {
+    if (!isConnected || !localStream) return;
+    isPaused = !isPaused;
+    for (const track of localStream.getAudioTracks()) {
+      track.enabled = !isPaused;
+    }
+    if (dataConn && dataConn.open) {
+      try { dataConn.send({ type: 'mute', muted: isPaused }); } catch (_) {}
+    }
+    updateControls();
+    setLiveState(isPaused ? 'Paused' : 'Streaming');
+  }
+
+  async function acquireMedia() {
+    stopLocalStream();
+    const wantAudio = streamType === 'mic' || streamType === 'both';
+    const wantVideo = streamType === 'cam' || streamType === 'both';
+
+    localStream = await navigator.mediaDevices.getUserMedia({
+      audio: wantAudio ? {
+        channelCount: 1,
+        sampleRate: 48000,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true
+      } : false,
+      video: wantVideo ? {
+        facingMode: 'environment',
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 30 }
+      } : false
+    });
+
+    if (wantVideo) {
+      txVideo.srcObject = localStream;
+      txCamBox.style.display = 'block';
+      renderHardwareControls(localStream.getVideoTracks()[0]);
+    }
+    return localStream;
+  }
+
+  async function connectSession() {
+    const code = codeInput.value.replace(/\D/g, '').slice(0, 6);
+    codeInput.value = code;
+    if (code.length !== 6) {
+      setError('Enter the 6-digit code from your computer.');
+      codeInput.focus();
+      return;
+    }
+
+    common.saveCode(code);
+    localStorage.setItem(cfg.STORAGE_KEYS.wasConnected, '1');
+    setError('');
+    isConnected = true;
+    isPaused = false;
+    updateControls();
+    setLiveState('Accessing media…');
+
+    try {
+      await acquireMedia();
+    } catch (_) {
+      disconnectSession('Mic/Camera permission denied.', false);
+      return;
+    }
+
+    await requestWakeLock();
+    setLiveState('Connecting…');
+
+    const targetId = common.peerIdFromCode(code);
+    peer = new Peer(undefined, cfg.PEER_OPTIONS);
+
+    peer.on('error', (err) => {
+      if (!isConnected) return;
+      if (err && err.type === 'peer-unavailable') {
+        disconnectSession('Code not found. Open Receiver on computer first.', false);
+      } else {
+        disconnectSession('Connection error. Check network.', false);
+      }
+    });
+
+    peer.on('open', () => {
+      if (!isConnected) return;
+
+      dataConn = peer.connect(targetId, { reliable: true });
+
+      dataConn.on('open', () => {
+        if (!isConnected) return;
+        try {
+          dataConn.send({ type: 'mode', mode: currentMode });
+          dataConn.send({ type: 'mute', muted: isPaused });
+        } catch (_) {}
+
+        pingTimer = setInterval(() => {
+          if (dataConn && dataConn.open) {
+            try { dataConn.send({ type: 'ping', t: performance.now() }); } catch (_) {}
+          }
+        }, cfg.PING_INTERVAL_MS);
+      });
+
+      dataConn.on('data', (msg) => {
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'busy') {
+          disconnectSession('Receiver is already in use.', false);
+        } else if (msg.type === 'bye') {
+          disconnectSession('', true);
+        } else if (msg.type === 'pong' && typeof msg.t === 'number') {
+          const oneWay = (performance.now() - msg.t) / 2;
+          const jitter = typeof msg.jitterMs === 'number' ? msg.jitterMs : 0;
+          setLiveState(isPaused ? 'Paused' : 'Streaming', oneWay + jitter);
+        }
+      });
+
+      dataConn.on('close', () => {
+        if (isConnected) {
+          disconnectSession('Disconnected from computer.', false);
+        }
+      });
+
+      const modeCfg = cfg.AUDIO_MODES[currentMode] || cfg.AUDIO_MODES.low;
+      mediaCall = peer.call(targetId, localStream, {
+        sdpTransform: (sdp) => common.mungeOpusSdp(sdp, modeCfg)
+      });
+
+      if (mediaCall && mediaCall.peerConnection) {
+        const pc = mediaCall.peerConnection;
+        pc.addEventListener('iceconnectionstatechange', () => {
+          if (!isConnected) return;
+          if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+            setLiveState(isPaused ? 'Paused' : 'Streaming');
+            startRingPulse();
+            applySenderBitrate(pc, currentMode);
+          } else if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
+            disconnectSession('Connection lost.', false);
+          }
+        });
+      }
+
+      mediaCall.on('close', () => {
+        if (isConnected) {
+          disconnectSession('Disconnected from computer.', false);
+        }
+      });
+    });
+  }
+
+  codeInput.addEventListener('input', () => {
+    codeInput.value = codeInput.value.replace(/\D/g, '').slice(0, 6);
+    setError('');
+  });
+
+  micBtn.addEventListener('click', () => {
+    if (!isConnected) {
+      connectSession();
+    } else {
+      togglePause();
+    }
+  });
+
+  disconnectBtn.addEventListener('click', () => {
+    disconnectSession('', true);
+  });
+
+  modesWrap.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn || !btn.dataset.mode) return;
+    const modeName = btn.dataset.mode;
+    if (!cfg.AUDIO_MODES[modeName]) return;
+    currentMode = modeName;
+    localStorage.setItem(cfg.STORAGE_KEYS.audioMode, currentMode);
+    updateModeUI();
+    if (isConnected) {
+      if (dataConn && dataConn.open) {
+        try { dataConn.send({ type: 'mode', mode: currentMode }); } catch (_) {}
+      }
+      if (mediaCall && mediaCall.peerConnection) {
+        applySenderBitrate(mediaCall.peerConnection, currentMode);
+      }
+    }
+  });
+
+  streamTypesWrap.addEventListener('click', async (e) => {
+    const btn = e.target.closest('button');
+    if (!btn || !btn.dataset.stype) return;
+    const nextType = btn.dataset.stype;
+    if (nextType === streamType) return;
+    streamType = nextType;
+    localStorage.setItem(cfg.STORAGE_KEYS.streamType, streamType);
+    updateStreamTypeUI();
+
+    if (isConnected) {
+      // Cleanly re-call with updated audio/video tracks
+      disconnectSession('', false);
+      await connectSession();
+    }
+  });
+
+  // Auto-reconnect when returning from mobile background/recents
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      const saved = common.getSavedCode();
+      const shouldReconnect = localStorage.getItem(cfg.STORAGE_KEYS.wasConnected) === '1';
+      if (isConnected && !wakeLock) requestWakeLock();
+      if (!isConnected && shouldReconnect && saved && common.currentRoute() === 'send') {
+        codeInput.value = saved;
+        connectSession();
+      }
+    }
+  });
+
+  window.addEventListener('beforeunload', () => {
+    if (isConnected) disconnectSession('', false);
+  });
+
+  const savedCode = common.getSavedCode();
+  if (savedCode) codeInput.value = savedCode;
+  updateModeUI();
+  updateStreamTypeUI();
+  applyGridUI();
+  updateControls();
+})();
