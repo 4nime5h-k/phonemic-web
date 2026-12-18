@@ -1,20 +1,19 @@
 # usephone
 
-Turn your phone into a wireless **Mic** and **Camera** for your computer — peer-to-peer over WebRTC, no accounts, no stored media.
+High-precision **1080p H.264 Camera** and **48 kHz Studio Mic** from your phone to Linux, with an always-ready virtual webcam (`PhoneCam`) and virtual microphone (`Phone Mic`) for Google Meet, Zoom, and Discord.
 
-## How It Works
+## Architecture
 
 ```mermaid
 flowchart LR
-    Phone["📱 Phone (#send)"] -->|WebRTC| Browser["💻 Computer (#receive)"]
-    Browser -->|Audio| Mic["🎙️ Phone Mic"]
-    Browser -->|127.0.0.1 WebRTC| Bridge["⚡ GStreamer Bridge"]
-    Bridge -->|/dev/video0| Cam["📷 PhoneCam"]
-    Mic --> Apps["Google Meet / Zoom / Discord"]
-    Cam --> Apps
+    Phone["📱 Android App (Camera2 + MediaCodec)"] -->|"H.264 12Mbps + 48kHz PCM (Wi-Fi / USB)"| Daemon["⚡ usephone Linux Daemon"]
+    Daemon -->|"1920×1080 YUV420 (Always-Ready)"| Cam["📷 PhoneCam (/dev/video0)"]
+    Daemon -->|"48kHz s16le (10ms)"| Mic["🎙️ Phone Mic (PipeWire)"]
+    Cam --> Apps["Google Meet / Zoom / Discord"]
+    Mic --> Apps
 ```
 
-## Ubuntu Quick Start
+## Ubuntu Setup
 
 Run once in your terminal:
 
@@ -22,15 +21,18 @@ Run once in your terminal:
 git clone https://github.com/4nime5h-k/phonemic-web.git ~/.usephone && ~/.usephone/scripts/setup-linux.sh
 ```
 
-Then connect:
+Build and install the Android app onto your phone via USB (`openjdk-21-jdk-headless` required):
 
-1. Open **`/#setup`**, select **`PhoneMic_Output`**, and test the tone *(first time only)*.
-2. Open **`/#receive`** on your computer to get your 6-digit code.
-3. Open **`/#send`** on your phone, enter the code, and tap to connect.
-4. Pick **`Phone Mic`** and **`PhoneCam`** in Google Meet, Zoom, or Discord.
+```bash
+cd ~/.usephone/android && ./gradlew assembleDebug && adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+1. Open **usephone** on your phone — it auto-discovers your PC on Wi-Fi (or tap **USB** after `adb forward tcp:19838 tcp:19838`).
+2. Open **`http://localhost:19837/#receive`** on your computer for live preview, rotation, mirror, and color controls.
+3. Pick **`PhoneCam`** and **`Phone Mic`** in Google Meet, Zoom, or Discord.
 
 <details>
-<summary>Uninstall virtual devices anytime</summary>
+<summary>Uninstall Linux virtual devices anytime</summary>
 
 ```bash
 ~/.usephone/scripts/uninstall-linux.sh
@@ -40,8 +42,8 @@ Then connect:
 
 ## Features
 
-| Side | Highlights |
+| Component | Highlights |
 | :--- | :--- |
-| **Phone (`#send`)** | Fullscreen Camera UI, live **Front / Back** lens switch, **Pause**, **Grid**, **Filters**, and hardware controls (`Zoom`, `Exposure`, `ISO`, `Focus`) |
-| **Computer (`#receive`)** | Persistent 6-digit code, **Rotate** (`0° / 90° / 180° / 270°`), **Mirror**, look sliders, and `1280×720` `YUY2` virtual camera output |
-| **Audio** | 48 kHz Opus (`10–20 ms` frames, in-band FEC), `AudioWorklet` playout, remembered output device |
+| **Android App (`android/`)** | Hardware `Camera2` + `MediaCodec` (`1080p @ 12 Mbps` / `720p @ 6 Mbps`), `48 kHz` studio PCM audio, exact sensor orientation (`0/90/180/270`), front/back lens flip, zoom, exposure, flash, grid, foreground service |
+| **Linux Daemon (`scripts/bridge.py`)** | Keeps `/dev/video0` continuously fed at `1920×1080` so Meet always detects `PhoneCam`, `lanczos` scaling, live rotate/mirror/EQ, `pacat` 10ms virtual mic, UDP LAN auto-discovery |
+| **Web Hub (`#receive` / `#setup`)** | Live preview, 6-digit pairing code, LAN IP display, color/rotation controls, plus WebRTC browser fallback for iOS/desktop |

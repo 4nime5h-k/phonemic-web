@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if command -v gradle >/dev/null 2>&1; then
+  exec gradle -p "$SCRIPT_DIR" "$@"
+fi
+
+CACHED_GRADLE="$(find "${HOME}/.gradle/wrapper/dists" -type f -name "gradle" -path "*/bin/gradle" 2>/dev/null | head -n 1 || true)"
+if [ -n "$CACHED_GRADLE" ]; then
+  exec "$CACHED_GRADLE" -p "$SCRIPT_DIR" "$@"
+fi
+
+echo "Gradle not found. Install gradle or open android/ in Android Studio."
+exit 1

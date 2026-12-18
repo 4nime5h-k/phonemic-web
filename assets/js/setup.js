@@ -41,22 +41,23 @@
     ],
     linux: [
       {
-        title: 'Run one-command setup',
-        desc: 'Installs Phone Mic, PhoneCam (v4l2loopback), and the background camera bridge (no OBS needed):',
-        cmd: 'git clone https://github.com/4nime5h-k/phonemic-web.git ~/.phonemic && ~/.phonemic/scripts/setup-linux.sh'
+        title: 'Run one-command Linux setup',
+        desc: 'Installs Phone Mic, PhoneCam (1080p v4l2loopback), and the always-on daemon:',
+        cmd: 'git clone https://github.com/4nime5h-k/phonemic-web.git ~/.usephone && ~/.usephone/scripts/setup-linux.sh'
       },
       {
-        title: 'Set the output',
-        desc: 'Choose “PhoneMic_Output” as the output device below (click the dropdown to refresh labels).'
+        title: 'Install Android Sender App (max quality)',
+        desc: 'Build & install the native 1080p H.264 + 48kHz PCM Android app via ADB (requires JDK 21):',
+        cmd: 'cd ~/.usephone/android && ./gradlew assembleDebug && adb install -r app/build/outputs/apk/debug/app-debug.apk'
       },
       {
-        title: 'Pick the mic & camera',
-        desc: 'Open Receiver, connect your phone, then select “Phone Mic” and “PhoneCam” in Google Meet, Zoom, or Discord.'
+        title: 'Connect via Wi-Fi or USB',
+        desc: 'Open the usephone Android app (auto-discovers your PC on Wi-Fi), or run for zero-latency USB:',
+        cmd: 'adb forward tcp:19838 tcp:19838'
       },
       {
-        title: 'Undo anytime',
-        desc: 'Removes virtual devices and stops the background bridge:',
-        cmd: '~/.phonemic/scripts/uninstall-linux.sh'
+        title: 'Pick in Google Meet / Zoom',
+        desc: 'Select “PhoneCam” as your camera and “Phone Mic” as your microphone (always ready).'
       }
     ]
   };

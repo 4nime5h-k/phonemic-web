@@ -6,9 +6,9 @@ BRIDGE_PATH="${SCRIPT_DIR}/bridge.py"
 
 echo "=== usephone Linux Setup ==="
 
-# 1. Check and install required packages
+# 1. Install minimal native media packages
 MISSING_PKGS=()
-for pkg in v4l2loopback-dkms v4l2loopback-utils ffmpeg pulseaudio-utils python3 python3-gi gstreamer1.0-plugins-bad gstreamer1.0-plugins-good gstreamer1.0-libav gstreamer1.0-nice gir1.2-gst-plugins-bad-1.0; do
+for pkg in v4l2loopback-dkms v4l2loopback-utils ffmpeg pulseaudio-utils python3; do
   if ! dpkg -s "$pkg" >/dev/null 2>&1; then
     MISSING_PKGS+=("$pkg")
   fi
@@ -50,24 +50,28 @@ if [ "$CAM_DEV" = "Not detected" ]; then
   [ -n "$FIRST_VID" ] && CAM_DEV="$FIRST_VID"
 fi
 
-# 3. Create PipeWire/PulseAudio virtual microphone (idempotent)
-if pactl list short sinks 2>/dev/null | grep -q 'phonemic_sink'; then
-  echo "Virtual mic already active (Phone Mic)."
-else
-  echo "Creating virtual mic (Phone Mic)..."
+# 3. Ensure a single clean PipeWire/PulseAudio virtual microphone (Phone Mic)
+SINK_COUNT=$(pactl list short sinks 2>/dev/null | grep -c 'phonemic_sink' || true)
+MIC_COUNT=$(pactl list short sources 2>/dev/null | grep -c 'phonemic_mic' || true)
+if [ "$SINK_COUNT" -ne 1 ] || [ "$MIC_COUNT" -ne 1 ]; then
+  echo "Resetting virtual mic (Phone Mic)..."
+  pactl unload-module module-remap-source 2>/dev/null || true
+  pactl unload-module module-null-sink 2>/dev/null || true
   pactl load-module module-null-sink sink_name=phonemic_sink sink_properties=device.description=PhoneMic_Output >/dev/null
   pactl load-module module-remap-source master=phonemic_sink.monitor source_name=phonemic_mic source_properties=device.description="Phone Mic" >/dev/null
+else
+  echo "Virtual mic already active (Phone Mic)."
 fi
 
-# 4. Install and start background camera bridge (systemd user service)
+# 4. Install and start background usephone daemon (systemd user service)
 chmod +x "$BRIDGE_PATH"
 USER_UNIT_DIR="${HOME}/.config/systemd/user"
 mkdir -p "$USER_UNIT_DIR"
 
 cat > "${USER_UNIT_DIR}/usephone-bridge.service" <<EOF
 [Unit]
-Description=usephone Virtual Camera Bridge
-After=default.target
+Description=usephone Native Virtual Camera & Mic Daemon
+After=default.target pipewire-pulse.service
 
 [Service]
 ExecStart=/usr/bin/python3 ${BRIDGE_PATH}
@@ -84,9 +88,7 @@ systemctl --user restart usephone-bridge.service
 
 echo ""
 echo "=== Setup Complete ==="
-echo "Virtual Mic Output (select in #setup) : PhoneMic_Output"
-echo "Virtual Mic Input  (select in apps)   : Phone Mic"
-echo "Virtual Camera     (v4l2loopback)     : ${CAM_DEV}"
-echo "Camera Bridge      (systemd --user)   : active on 127.0.0.1:19837"
-echo ""
-echo "Open the Receiver page in your browser, pair your phone, and pick PhoneCam in Google Meet."
+echo "Virtual Mic Input  (Google Meet) : Phone Mic"
+echo "Virtual Camera     (Google Meet) : PhoneCam (${CAM_DEV})"
+echo "Dashboard                        : http://localhost:19837/#receive"
+echo "Native TCP / UDP Discovery       : 19838 / 19839"

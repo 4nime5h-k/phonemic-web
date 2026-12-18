@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """
-Direct PeerJS + GStreamer receiver daemon for usephone on Linux.
+usephone Native Linux Daemon (High-Precision Video + Studio Audio)
 
-Connects directly to PeerJS (0.peerjs.com) with a persistent 6-digit code,
-terminates WebRTC natively in GStreamer (webrtcbin), and routes:
-  - Audio -> PulseAudio/PipeWire null sink (phonemic_sink -> "Phone Mic")
-  - Video -> v4l2loopback (/dev/video0 -> "PhoneCam")
-
-No browser middleman, no Brave Shields localhost block, no setSinkId() drift.
+- Keeps /dev/video* (v4l2loopback) continuously open at 1920x1080 yuv420p @ 30fps
+  with a standby frame when idle, so Google Meet / Zoom / Chrome ALWAYS detect
+  PhoneCam immediately and never drop on reconnect or rotation.
+- Native TCP server (port 19838, also works over USB via `adb forward`):
+    Packet format: [type:1B][flags:1B][length:4B BE][payload]
+      0x01 = H.264 Annex-B video frame (flags bits 0-1: rotation 0/90/180/270, bit 2: mirror)
+      0x02 = 48 kHz mono s16le PCM audio -> pacat --device=phonemic_sink
+      0x03 = Hello JSON (client metadata)
+      0x04 = Ping/Control JSON
+- UDP discovery responder (port 19839) so the Android app auto-discovers the PC on Wi-Fi.
+- HTTP + WebSocket server (port 19837) serving the local web hub, /status, /preview.jpg,
+  /control, and /video fallback for browser senders.
 """
 
 import asyncio
@@ -19,41 +25,32 @@ import mimetypes
 import os
 import random
 import signal
-import ssl
+import socket
 import struct
 import subprocess
 import sys
 import threading
+import time
 
-HOST = os.environ.get("USEPHONE_BRIDGE_HOST", "127.0.0.1")
-PORT = int(os.environ.get("USEPHONE_BRIDGE_PORT", "19837"))
-PEERJS_HOST = os.environ.get("USEPHONE_PEERJS_HOST", "0.peerjs.com")
-PEERJS_PORT = int(os.environ.get("USEPHONE_PEERJS_PORT", "443"))
-PEER_PREFIX = "usephone-"
+HTTP_HOST = os.environ.get("USEPHONE_BRIDGE_HOST", "127.0.0.1")
+HTTP_PORT = int(os.environ.get("USEPHONE_BRIDGE_PORT", "19837"))
+TCP_PORT = int(os.environ.get("USEPHONE_TCP_PORT", "19838"))
+UDP_PORT = int(os.environ.get("USEPHONE_UDP_PORT", "19839"))
+OUT_W = int(os.environ.get("USEPHONE_WIDTH", "1920"))
+OUT_H = int(os.environ.get("USEPHONE_HEIGHT", "1080"))
+OUT_FPS = int(os.environ.get("USEPHONE_FPS", "30"))
+FRAME_BYTES = OUT_W * OUT_H * 3 // 2
+
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WEB_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".config", "usephone")
 CODE_FILE = os.path.join(STATE_DIR, "code")
 
-HAS_GST_WEBRTC = False
-try:
-    import gi
-    gi.require_version("Gst", "1.0")
-    gi.require_version("GstWebRTC", "1.0")
-    gi.require_version("GstSdp", "1.0")
-    from gi.repository import Gst, GstWebRTC, GstSdp, GLib
-    Gst.init(None)
-    if (
-        Gst.ElementFactory.find("webrtcbin")
-        and Gst.ElementFactory.find("v4l2sink")
-        and Gst.ElementFactory.find("pulsesink")
-        and Gst.ElementFactory.find("nicesrc")
-        and Gst.ElementFactory.find("dtlsenc")
-        and Gst.ElementFactory.find("srtpenc")
-    ):
-        HAS_GST_WEBRTC = True
-except Exception:
-    HAS_GST_WEBRTC = False
+PKT_VIDEO_H264 = 0x01
+PKT_AUDIO_PCM = 0x02
+PKT_HELLO = 0x03
+PKT_CONTROL = 0x04
+PKT_ACK = 0x05
 
 
 def load_or_create_code():
@@ -76,6 +73,17 @@ def rotate_code():
     return c
 
 
+def get_lan_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
 def find_virtual_camera():
     preferred = ("PhoneCam", "usephone Camera", "Dummy")
     for name_path in sorted(glob.glob("/sys/class/video4linux/video*/name")):
@@ -93,417 +101,457 @@ def find_virtual_camera():
     return None, None
 
 
-class GstPeerSession:
-    """One GStreamer webrtcbin peer connection (media or data) for PeerJS."""
+def make_standby_frame(w, h):
+    """Generates a clean dark-slate 1920x1080 YUV420p standby frame in pure Python."""
+    y_plane = bytearray([22]) * (w * h)
+    # Subtle center accent bar (6px tall, 140px wide)
+    cy = h // 2
+    cx0 = (w // 2) - 70
+    cx1 = (w // 2) + 70
+    for row in range(cy - 3, cy + 3):
+        off = row * w
+        y_plane[off + cx0:off + cx1] = b"\xb0" * (cx1 - cx0)
+    uv_size = (w // 2) * (h // 2)
+    u_plane = b"\x80" * uv_size
+    v_plane = b"\x80" * uv_size
+    return bytes(y_plane) + u_plane + v_plane
 
-    def __init__(self, peerjs_client, remote_peer, conn_id, kind, dev, loop):
-        self.peerjs = peerjs_client
-        self.remote_peer = remote_peer
-        self.conn_id = conn_id
-        self.kind = kind  # "media" or "data"
-        self.dev = dev
-        self.loop = loop
 
-        self.pipeline = Gst.Pipeline.new(f"usephone-{kind}-{conn_id[:8]}")
-        self.webrtc = Gst.ElementFactory.make("webrtcbin", "recv")
-        self.webrtc.set_property("bundle-policy", GstWebRTC.WebRTCBundlePolicy.MAX_BUNDLE)
-        self.webrtc.set_property("latency", 0)
-        self.webrtc.set_property("stun-server", "stun://stun.l.google.com:19302")
-        self.pipeline.add(self.webrtc)
+class VideoEngine:
+    """
+    Owns /dev/video* persistently so Google Meet & browsers always detect PhoneCam.
+    Continuously paces latest_frame at OUT_FPS into v4l2loopback.
+    """
 
-        self.videoflip = None
-        self.videobalance = None
-        self.volume = None
-        self.data_channel = None
-        self.pending_candidates = []
-        self.remote_desc_set = False
+    def __init__(self):
+        self.dev, self.label = find_virtual_camera()
+        self.standby_frame = make_standby_frame(OUT_W, OUT_H)
+        self.latest_frame = self.standby_frame
+        self.frame_lock = threading.Lock()
+        self.stop_event = threading.Event()
 
-        self.webrtc.connect("on-ice-candidate", self._on_ice_candidate)
-        self.webrtc.connect("pad-added", self._on_pad_added)
-        self.webrtc.connect("on-data-channel", self._on_data_channel)
+        self.writer_proc = None
+        self.decoder_proc = None
+        self.decoder_lock = threading.Lock()
+        self.decoder_reader_thread = None
 
-        self.pipeline.set_state(Gst.State.PLAYING)
+        self.pacat_proc = None
+        self.pacat_lock = threading.Lock()
 
-    def _on_data_channel(self, _webrtc, channel):
-        self.data_channel = channel
-        channel.connect("on-message-string", self._on_dc_message)
-        channel.connect("on-message-data", self._on_dc_data)
+        self.code = load_or_create_code()
+        self.connected = False
+        self.client_name = ""
+        self.client_transport = ""  # "native" or "web"
+        self.phone_rotation = 0
+        self.phone_mirror = False
+        self.user_rotation = 0
+        self.user_mirror = False
+        self.filters = {"brightness": 100, "contrast": 100, "saturation": 100}
+        self.fps_count = 0
+        self.measured_fps = 0
+        self.last_fps_ts = time.monotonic()
+        self.bytes_rx = 0
+        self.last_rx_ts = 0.0
 
-    def _on_dc_data(self, _dc, gbytes):
-        try:
-            self._handle_dc_text(gbytes.get_data().decode("utf-8", errors="ignore"))
-        except Exception:
-            pass
-
-    def _on_dc_message(self, _dc, text):
-        self._handle_dc_text(text)
-
-    def _handle_dc_text(self, text):
-        try:
-            msg = json.loads(text)
-        except Exception:
-            return
-        if not isinstance(msg, dict):
-            return
-        mtype = msg.get("type")
-        if mtype == "ping":
-            self._send_dc({"type": "pong", "t": msg.get("t"), "jitterMs": 0})
-        elif mtype == "mute":
-            self.peerjs.set_muted(bool(msg.get("muted")))
-        elif mtype == "filters" and isinstance(msg.get("filters"), dict):
-            self.peerjs.update_filters(msg["filters"])
-        elif mtype == "bye":
-            asyncio.run_coroutine_threadsafe(self.peerjs.disconnect_remote(), self.loop)
-
-    def _send_dc(self, obj):
-        if self.data_channel:
-            try:
-                self.data_channel.emit("send-string", json.dumps(obj))
-            except Exception:
-                pass
-
-    def send_bye(self):
-        self._send_dc({"type": "bye"})
-
-    def _on_pad_added(self, _element, pad):
-        if pad.get_direction() != Gst.PadDirection.SRC:
-            return
-        caps = pad.get_current_caps() or pad.query_caps()
-        if not caps:
-            return
-        cap_str = caps.to_string()
-        media = ""
-        if caps.get_size() > 0:
-            st = caps.get_structure(0)
-            media = st.get_string("media") or ""
-
-        if media == "audio" or "audio" in cap_str:
-            bin_desc = (
-                "decodebin ! queue leaky=downstream max-size-buffers=8 "
-                "! audioconvert ! audioresample "
-                "! volume name=avol volume=1.0 "
-                "! pulsesink device=phonemic_sink sync=false"
-            )
-            try:
-                abin = Gst.parse_bin_from_description(bin_desc, True)
-                self.volume = abin.get_by_name("avol")
-                if self.peerjs.muted and self.volume:
-                    self.volume.set_property("volume", 0.0)
-                self.pipeline.add(abin)
-                abin.sync_state_with_parent()
-                pad.link(abin.get_static_pad("sink"))
-            except Exception as e:
-                print(f"Audio pad link error: {e}", flush=True)
-            return
-
-        if (media == "video" or "video" in cap_str) and self.dev:
-            bin_desc = (
-                "decodebin ! queue leaky=downstream max-size-buffers=2 "
-                "! videoconvert "
-                "! videoflip name=vflip method=8 "
-                "! videobalance name=vbal "
-                "! videoscale add-borders=true "
-                "! videoconvert "
-                "! video/x-raw,width=1280,height=720,format=YUY2 "
-                "! identity drop-allocation=true "
-                f"! v4l2sink device={self.dev} sync=false"
-            )
-            try:
-                vbin = Gst.parse_bin_from_description(bin_desc, True)
-                self.videoflip = vbin.get_by_name("vflip")
-                self.videobalance = vbin.get_by_name("vbal")
-                self.apply_transform(self.peerjs.rotation, self.peerjs.mirror)
-                self.apply_filters(self.peerjs.filters)
-                self.pipeline.add(vbin)
-                vbin.sync_state_with_parent()
-                pad.link(vbin.get_static_pad("sink"))
-                self.peerjs.connected = True
-            except Exception as e:
-                print(f"Video pad link error: {e}", flush=True)
-
-    def _on_ice_candidate(self, _element, mlineindex, candidate):
-        payload = {
-            "candidate": {
-                "candidate": candidate,
-                "sdpMLineIndex": int(mlineindex),
-                "sdpMid": str(mlineindex),
-            },
-            "type": self.kind,
-            "connectionId": self.conn_id,
-        }
-        asyncio.run_coroutine_threadsafe(
-            self.peerjs.send_signal("CANDIDATE", self.remote_peer, payload),
-            self.loop,
-        )
-
-    def handle_offer(self, sdp_text):
-        res, sdp_msg = GstSdp.SDPMessage.new_from_text(sdp_text)
-        if res != GstSdp.SDPResult.OK:
-            return
-        offer = GstWebRTC.WebRTCSessionDescription.new(GstWebRTC.WebRTCSDPType.OFFER, sdp_msg)
-        promise = Gst.Promise.new_with_change_func(self._on_offer_set, None, None)
-        self.webrtc.emit("set-remote-description", offer, promise)
-
-    def _on_offer_set(self, promise, _u1, _u2):
-        promise.wait()
-        self.remote_desc_set = True
-        for cand_obj in self.pending_candidates:
-            self._add_candidate_now(cand_obj)
-        self.pending_candidates.clear()
-
-        ans_promise = Gst.Promise.new_with_change_func(self._on_answer_created, None, None)
-        self.webrtc.emit("create-answer", None, ans_promise)
-
-    def _on_answer_created(self, promise, _u1, _u2):
-        promise.wait()
-        reply = promise.get_reply()
-        if not reply:
-            return
-        answer = reply.get_value("answer")
-        if answer is None:
-            return
-        set_promise = Gst.Promise.new()
-        self.webrtc.emit("set-local-description", answer, set_promise)
-        sdp_text = answer.sdp.as_text()
-        payload = {
-            "sdp": {"type": "answer", "sdp": sdp_text},
-            "type": self.kind,
-            "connectionId": self.conn_id,
-            "browser": "GStreamer",
-        }
-        asyncio.run_coroutine_threadsafe(
-            self.peerjs.send_signal("ANSWER", self.remote_peer, payload),
-            self.loop,
-        )
-
-    def handle_candidate(self, cand_obj):
-        if not cand_obj:
-            return
-        if not self.remote_desc_set:
-            self.pending_candidates.append(cand_obj)
+    def start(self):
+        if self.dev:
+            self._start_v4l2_writer()
+            threading.Thread(target=self._pacing_loop, daemon=True).start()
         else:
-            self._add_candidate_now(cand_obj)
-
-    def _add_candidate_now(self, cand_obj):
-        cand = cand_obj.get("candidate", "")
-        mline = cand_obj.get("sdpMLineIndex", 0)
-        if cand:
-            try:
-                self.webrtc.emit("add-ice-candidate", int(mline), cand)
-            except Exception:
-                pass
-
-    def apply_muted(self, muted):
-        if self.volume:
-            try:
-                self.volume.set_property("volume", 0.0 if muted else 1.0)
-            except Exception:
-                pass
-
-    def apply_transform(self, rotation, mirror):
-        if not self.videoflip:
-            return
-        method_map = {0: 8, 90: 1, 180: 2, 270: 3}
-        m = method_map.get(int(rotation or 0) % 360, 8)
-        if mirror and (int(rotation or 0) % 360) == 0:
-            m = 4
-        try:
-            self.videoflip.set_property("method", m)
-        except Exception:
-            pass
-
-    def apply_filters(self, f):
-        if not self.videobalance or not isinstance(f, dict):
-            return
-        try:
-            b = (float(f.get("brightness", 100)) - 100.0) / 100.0
-            c = float(f.get("contrast", 100)) / 100.0
-            s = float(f.get("saturation", 100)) / 100.0
-            self.videobalance.set_property("brightness", max(-1.0, min(1.0, b)))
-            self.videobalance.set_property("contrast", max(0.0, min(2.0, c)))
-            self.videobalance.set_property("saturation", max(0.0, min(2.0, s)))
-        except Exception:
-            pass
+            print("WARNING: No /dev/video* found; running in audio-only mode", flush=True)
 
     def stop(self):
-        if self.pipeline:
+        self.stop_event.set()
+        self.stop_decoder()
+        self.stop_audio()
+        if self.writer_proc:
             try:
-                self.pipeline.set_state(Gst.State.NULL)
+                self.writer_proc.stdin.close()
             except Exception:
                 pass
-            self.pipeline = None
-
-
-class PeerJsClient:
-    """Maintains persistent WebSocket connection to 0.peerjs.com and dispatches calls to GstPeerSession."""
-
-    def __init__(self, loop):
-        self.loop = loop
-        self.code = load_or_create_code()
-        self.reader = None
-        self.writer = None
-        self.write_lock = asyncio.Lock()
-        self.sessions = {}  # connectionId -> GstPeerSession
-        self.connected = False
-        self.muted = False
-        self.rotation = 0
-        self.mirror = False
-        self.filters = {"brightness": 100, "contrast": 100, "saturation": 100}
-        self._stop_flag = False
-        self._glib_loop = None
-
-        if HAS_GST_WEBRTC:
-            self._glib_loop = GLib.MainLoop()
-            threading.Thread(target=self._glib_loop.run, daemon=True).start()
-
-    async def run_forever(self):
-        while not self._stop_flag:
             try:
-                await self._connect_and_loop()
-            except Exception as e:
-                print(f"PeerJS reconnect in 3s: {e}", flush=True)
-            await self.disconnect_remote()
-            if not self._stop_flag:
-                await asyncio.sleep(3)
+                self.writer_proc.terminate()
+                self.writer_proc.wait(timeout=2)
+            except Exception:
+                pass
+            self.writer_proc = None
 
-    async def _connect_and_loop(self):
-        if not HAS_GST_WEBRTC:
-            await asyncio.sleep(60)
+    def _start_v4l2_writer(self):
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-fflags", "nobuffer",
+            "-flags", "low_delay",
+            "-f", "rawvideo",
+            "-pixel_format", "yuv420p",
+            "-video_size", f"{OUT_W}x{OUT_H}",
+            "-framerate", str(OUT_FPS),
+            "-i", "pipe:0",
+            "-f", "v4l2",
+            "-pix_fmt", "yuv420p",
+            self.dev,
+        ]
+        self.writer_proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+    def _pacing_loop(self):
+        interval = 1.0 / OUT_FPS
+        next_t = time.monotonic()
+        while not self.stop_event.is_set():
+            if self.writer_proc is None or self.writer_proc.poll() is not None:
+                time.sleep(0.5)
+                self._start_v4l2_writer()
+                next_t = time.monotonic()
+                continue
+
+            with self.frame_lock:
+                buf = self.latest_frame
+
+            try:
+                self.writer_proc.stdin.write(buf)
+                self.writer_proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                try:
+                    self.writer_proc.kill()
+                except Exception:
+                    pass
+                self.writer_proc = None
+                continue
+
+            next_t += interval
+            now = time.monotonic()
+            if next_t < now - interval * 3:
+                next_t = now
+            elif next_t > now:
+                time.sleep(next_t - now)
+
+    def _build_vf_filter(self):
+        parts = []
+        total_rot = (self.phone_rotation + self.user_rotation) % 360
+        if total_rot == 90:
+            parts.append("transpose=1")
+        elif total_rot == 180:
+            parts.append("transpose=1,transpose=1")
+        elif total_rot == 270:
+            parts.append("transpose=2")
+
+        if self.phone_mirror ^ self.user_mirror:
+            parts.append("hflip")
+
+        b = max(-1.0, min(1.0, (float(self.filters.get("brightness", 100)) - 100.0) / 100.0))
+        c = max(0.0, min(2.0, float(self.filters.get("contrast", 100)) / 100.0))
+        s = max(0.0, min(3.0, float(self.filters.get("saturation", 100)) / 100.0))
+        if abs(b) > 0.01 or abs(c - 1.0) > 0.01 or abs(s - 1.0) > 0.01:
+            parts.append(f"eq=brightness={b:.2f}:contrast={c:.2f}:saturation={s:.2f}")
+
+        parts.append(
+            f"scale={OUT_W}:{OUT_H}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={OUT_W}:{OUT_H}:(ow-iw)/2:(oh-ih)/2:black,"
+            f"format=yuv420p"
+        )
+        return ",".join(parts)
+
+    def ensure_h264_decoder(self):
+        with self.decoder_lock:
+            if self.decoder_proc is not None and self.decoder_proc.poll() is None:
+                return
+            vf = self._build_vf_filter()
+            cmd = [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-fflags", "nobuffer",
+                "-flags", "low_delay",
+                "-probesize", "32",
+                "-analyzeduration", "0",
+                "-f", "h264",
+                "-i", "pipe:0",
+                "-vf", vf,
+                "-f", "rawvideo",
+                "-pix_fmt", "yuv420p",
+                "pipe:1",
+            ]
+            self.decoder_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            proc = self.decoder_proc
+            self.decoder_reader_thread = threading.Thread(
+                target=self._read_decoded_frames, args=(proc,), daemon=True
+            )
+            self.decoder_reader_thread.start()
+
+    def restart_decoder(self):
+        self.stop_decoder(reset_standby=False)
+
+    def stop_decoder(self, reset_standby=True):
+        with self.decoder_lock:
+            proc = self.decoder_proc
+            self.decoder_proc = None
+        if proc is not None:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=1)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if reset_standby:
+            with self.frame_lock:
+                self.latest_frame = self.standby_frame
+            self.measured_fps = 0
+            self.fps_count = 0
+
+    def _read_decoded_frames(self, proc):
+        while not self.stop_event.is_set():
+            try:
+                buf = proc.stdout.read(FRAME_BYTES)
+            except Exception:
+                break
+            if not buf or len(buf) < FRAME_BYTES:
+                break
+            with self.frame_lock:
+                self.latest_frame = buf
+            self.fps_count += 1
+            now = time.monotonic()
+            if now - self.last_fps_ts >= 1.0:
+                self.measured_fps = self.fps_count
+                self.fps_count = 0
+                self.last_fps_ts = now
+
+    def push_h264(self, nal_bytes, rotation_deg, mirror):
+        if rotation_deg != self.phone_rotation or mirror != self.phone_mirror:
+            self.phone_rotation = rotation_deg
+            self.phone_mirror = mirror
+            self.restart_decoder()
+
+        self.ensure_h264_decoder()
+        proc = self.decoder_proc
+        if proc is None or proc.stdin is None:
             return
-
-        token = f"tok{random.randint(100000, 999999)}"
-        peer_id = f"{PEER_PREFIX}{self.code}"
-        ssl_ctx = ssl.create_default_context()
-        self.reader, self.writer = await asyncio.open_connection(
-            PEERJS_HOST, PEERJS_PORT, ssl=ssl_ctx, server_hostname=PEERJS_HOST
-        )
-
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = (
-            f"GET /peerjs?key=peerjs&id={peer_id}&token={token} HTTP/1.1\r\n"
-            f"Host: {PEERJS_HOST}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.writer.write(req.encode("ascii"))
-        await self.writer.drain()
-
-        resp = await asyncio.wait_for(self.reader.readuntil(b"\r\n\r\n"), timeout=10)
-        if b"101 " not in resp.split(b"\r\n")[0]:
-            raise RuntimeError("PeerJS WebSocket upgrade failed")
-
-        print(f"PeerJS registered as {peer_id}", flush=True)
-        hb_task = asyncio.create_task(self._heartbeat())
         try:
-            while True:
-                opcode, payload = await read_ws_frame(self.reader, client_side=True)
-                if opcode == 0x8:
-                    break
-                if opcode == 0x9:
-                    async with self.write_lock:
-                        self.writer.write(build_ws_frame(0xA, payload, mask=True))
-                        await self.writer.drain()
-                    continue
-                if opcode == 0x1 and payload:
-                    await self._handle_peerjs_msg(json.loads(payload.decode("utf-8")))
-        finally:
-            hb_task.cancel()
+            proc.stdin.write(nal_bytes)
+            proc.stdin.flush()
+            self.bytes_rx += len(nal_bytes)
+            self.last_rx_ts = time.monotonic()
+        except (BrokenPipeError, OSError):
+            self.stop_decoder(reset_standby=False)
+
+    def push_mjpeg_frame(self, jpg_bytes):
+        """Fallback path for browser #send WebSocket (/video)."""
+        vf = self._build_vf_filter()
+        try:
+            raw = subprocess.check_output(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-f", "image2pipe", "-vcodec", "mjpeg", "-i", "pipe:0",
+                    "-vf", vf, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1",
+                ],
+                input=jpg_bytes,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            if len(raw) == FRAME_BYTES:
+                with self.frame_lock:
+                    self.latest_frame = raw
+                self.last_rx_ts = time.monotonic()
+        except Exception:
+            pass
+
+    def ensure_audio(self):
+        with self.pacat_lock:
+            if self.pacat_proc is not None and self.pacat_proc.poll() is None:
+                return
+            cmd = [
+                "pacat",
+                "--playback",
+                "--device=phonemic_sink",
+                "--rate=48000",
+                "--channels=1",
+                "--format=s16le",
+                "--latency-msec=10",
+                "--client-name=usephone",
+            ]
+            self.pacat_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    def push_pcm_audio(self, pcm_bytes, muted=False):
+        self.ensure_audio()
+        proc = self.pacat_proc
+        if proc is None or proc.stdin is None:
+            return
+        data = (b"\x00" * len(pcm_bytes)) if muted else pcm_bytes
+        try:
+            proc.stdin.write(data)
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            self.stop_audio()
+
+    def stop_audio(self):
+        with self.pacat_lock:
+            proc = self.pacat_proc
+            self.pacat_proc = None
+        if proc is not None:
             try:
-                self.writer.close()
+                proc.stdin.close()
             except Exception:
                 pass
-            self.writer = None
-            self.reader = None
+            try:
+                proc.terminate()
+                proc.wait(timeout=1)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
-    async def _heartbeat(self):
+    def get_preview_jpeg(self):
+        """Encodes the current frame as a 640x360 JPEG on demand for dashboard preview."""
+        with self.frame_lock:
+            buf = self.latest_frame
+        try:
+            return subprocess.check_output(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", f"{OUT_W}x{OUT_H}",
+                    "-i", "pipe:0",
+                    "-frames:v", "1", "-vf", "scale=640:360", "-q:v", "5", "-f", "mjpeg", "pipe:1",
+                ],
+                input=buf,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+        except Exception:
+            return b""
+
+
+engine = VideoEngine()
+active_native_writer = None
+
+
+async def handle_native_tcp(reader, writer):
+    """Handles binary stream from Android app over Wi-Fi TCP or USB adb forward."""
+    global active_native_writer
+    peer = writer.get_extra_info("peername")
+    print(f"Native client connected from {peer}", flush=True)
+
+    if active_native_writer and active_native_writer is not writer:
+        try:
+            active_native_writer.close()
+        except Exception:
+            pass
+    active_native_writer = writer
+
+    engine.connected = True
+    engine.client_transport = "native"
+    engine.client_name = str(peer[0]) if peer else "Android"
+
+    try:
         while True:
-            await asyncio.sleep(20)
-            await self.send_raw({"type": "HEARTBEAT"})
+            hdr = await reader.readexactly(6)
+            ptype, flags, length = struct.unpack("!BBI", hdr)
+            if length > 16 * 1024 * 1024:
+                break
+            payload = await reader.readexactly(length) if length > 0 else b""
 
-    async def send_raw(self, obj):
-        if not self.writer:
-            return
-        data = json.dumps(obj).encode("utf-8")
-        async with self.write_lock:
-            if not self.writer:
-                return
-            try:
-                self.writer.write(build_ws_frame(0x1, data, mask=True))
-                await self.writer.drain()
-            except Exception:
-                pass
+            if ptype == PKT_VIDEO_H264:
+                rot = (flags & 0x03) * 90
+                mirror = bool(flags & 0x04)
+                engine.push_h264(payload, rot, mirror)
+            elif ptype == PKT_AUDIO_PCM:
+                muted = bool(flags & 0x01)
+                engine.push_pcm_audio(payload, muted=muted)
+            elif ptype == PKT_HELLO:
+                try:
+                    info = json.loads(payload.decode("utf-8"))
+                    req_code = str(info.get("code", ""))
+                    if req_code and req_code != engine.code:
+                        ack = json.dumps({"ok": False, "error": "Invalid code"}).encode("utf-8")
+                        writer.write(struct.pack("!BBI", PKT_ACK, 0, len(ack)) + ack)
+                        await writer.drain()
+                        break
+                    if info.get("device"):
+                        engine.client_name = str(info["device"])
+                    ack = json.dumps({
+                        "ok": True,
+                        "host": socket.gethostname(),
+                        "width": OUT_W,
+                        "height": OUT_H,
+                        "fps": OUT_FPS,
+                    }).encode("utf-8")
+                    writer.write(struct.pack("!BBI", PKT_ACK, 0, len(ack)) + ack)
+                    await writer.drain()
+                except Exception:
+                    pass
+            elif ptype == PKT_CONTROL:
+                try:
+                    msg = json.loads(payload.decode("utf-8"))
+                    if msg.get("type") == "ping":
+                        pong = json.dumps({"type": "pong", "t": msg.get("t")}).encode("utf-8")
+                        writer.write(struct.pack("!BBI", PKT_ACK, 0, len(pong)) + pong)
+                        await writer.drain()
+                except Exception:
+                    pass
+    except (asyncio.IncompleteReadError, ConnectionResetError, OSError):
+        pass
+    finally:
+        print(f"Native client disconnected ({peer})", flush=True)
+        if active_native_writer is writer:
+            active_native_writer = None
+            engine.connected = False
+            engine.client_name = ""
+            engine.client_transport = ""
+            engine.stop_decoder(reset_standby=True)
+            engine.stop_audio()
+        try:
+            writer.close()
+        except Exception:
+            pass
 
-    async def send_signal(self, sig_type, dst, payload):
-        await self.send_raw({"type": sig_type, "dst": dst, "payload": payload})
 
-    async def _handle_peerjs_msg(self, msg):
-        mtype = msg.get("type")
-        if mtype == "ID-TAKEN":
-            self.code = rotate_code()
-            raise RuntimeError("ID taken, rotating code")
-        if mtype not in ("OFFER", "CANDIDATE"):
-            return
+def udp_discovery_loop():
+    """Responds to Android LAN discovery broadcasts on UDP 19839."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+        sock.bind(("0.0.0.0", UDP_PORT))
+    except OSError as e:
+        print(f"UDP discovery bind failed: {e}", flush=True)
+        return
 
-        src = msg.get("src")
-        payload = msg.get("payload") or {}
-        conn_id = payload.get("connectionId")
-        kind = payload.get("type", "media")
-        if not src or not conn_id:
-            return
-
-        if mtype == "OFFER":
-            sdp_obj = payload.get("sdp") or {}
-            sdp_text = sdp_obj.get("sdp")
-            if not sdp_text:
-                return
-            if conn_id in self.sessions:
-                self.sessions[conn_id].stop()
-            dev, _ = find_virtual_camera()
-            sess = GstPeerSession(self, src, conn_id, kind, dev, self.loop)
-            self.sessions[conn_id] = sess
-            sess.handle_offer(sdp_text)
-            if kind == "media":
-                self.connected = True
-        elif mtype == "CANDIDATE":
-            sess = self.sessions.get(conn_id)
-            if sess:
-                sess.handle_candidate(payload.get("candidate"))
-
-    def set_muted(self, muted):
-        self.muted = bool(muted)
-        for s in self.sessions.values():
-            s.apply_muted(self.muted)
-
-    def update_transform(self, rotation, mirror):
-        self.rotation = int(rotation or 0) % 360
-        self.mirror = bool(mirror)
-        for s in self.sessions.values():
-            s.apply_transform(self.rotation, self.mirror)
-
-    def update_filters(self, f):
-        if isinstance(f, dict):
-            self.filters.update(f)
-            for s in self.sessions.values():
-                s.apply_filters(self.filters)
-
-    async def disconnect_remote(self):
-        for s in list(self.sessions.values()):
-            s.send_bye()
-            s.stop()
-        self.sessions.clear()
-        self.connected = False
-
-    async def new_code(self):
-        await self.disconnect_remote()
-        self.code = rotate_code()
-        if self.writer:
-            try:
-                self.writer.close()
-            except Exception:
-                pass
-        return self.code
+    hostname = socket.gethostname()
+    while not engine.stop_event.is_set():
+        try:
+            data, addr = sock.recvfrom(1024)
+            if b"USEPHONE_DISCOVER" in data:
+                reply = json.dumps({
+                    "service": "usephone",
+                    "host": hostname,
+                    "ip": get_lan_ip(),
+                    "port": TCP_PORT,
+                    "code": engine.code,
+                }).encode("utf-8")
+                sock.sendto(reply, addr)
+        except OSError:
+            break
+    sock.close()
 
 
 def cors_headers():
@@ -515,51 +563,74 @@ def cors_headers():
     )
 
 
-async def read_ws_frame(reader, client_side=False):
+async def read_ws_frame(reader):
     header = await reader.readexactly(2)
     b1, b2 = header[0], header[1]
     opcode = b1 & 0x0F
     masked = (b2 & 0x80) != 0
     length = b2 & 0x7F
-
     if length == 126:
         length = struct.unpack("!H", await reader.readexactly(2))[0]
     elif length == 127:
         length = struct.unpack("!Q", await reader.readexactly(8))[0]
-
     mask_key = await reader.readexactly(4) if masked else b""
     payload = await reader.readexactly(length) if length > 0 else b""
-
     if masked and length > 0:
         rep = (mask_key * ((length // 4) + 1))[:length]
         payload = (int.from_bytes(payload, "little") ^ int.from_bytes(rep, "little")).to_bytes(length, "little")
-
     return opcode, payload
 
 
-def build_ws_frame(opcode, payload=b"", mask=False):
+def build_ws_frame(opcode, payload=b""):
     length = len(payload)
     first = 0x80 | (opcode & 0x0F)
-    mask_bit = 0x80 if mask else 0x00
     if length < 126:
-        hdr = bytes([first, mask_bit | length])
-    elif length < 65536:
-        hdr = struct.pack("!BBH", first, mask_bit | 126, length)
-    else:
-        hdr = struct.pack("!BBQ", first, mask_bit | 127, length)
-
-    if mask:
-        key = os.urandom(4)
-        rep = (key * ((length // 4) + 1))[:length]
-        masked = (int.from_bytes(payload, "little") ^ int.from_bytes(rep, "little")).to_bytes(length, "little") if length else b""
-        return hdr + key + masked
-    return hdr + payload
+        return bytes([first, length]) + payload
+    if length < 65536:
+        return struct.pack("!BBH", first, 126, length) + payload
+    return struct.pack("!BBQ", first, 127, length) + payload
 
 
-peer_client = None
+async def handle_web_video_ws(reader, writer, headers):
+    key = headers.get("sec-websocket-key", "")
+    if not key:
+        writer.close()
+        return
+    accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+    writer.write((
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    ).encode("ascii"))
+    await writer.drain()
+
+    writer.write(build_ws_frame(0x1, json.dumps({"type": "ready", "device": engine.dev, "label": engine.label}).encode("utf-8")))
+    await writer.drain()
+
+    try:
+        while True:
+            opcode, payload = await read_ws_frame(reader)
+            if opcode == 0x8:
+                break
+            if opcode == 0x9:
+                writer.write(build_ws_frame(0xA, payload))
+                await writer.drain()
+                continue
+            if opcode == 0x2 and payload:
+                engine.push_mjpeg_frame(payload)
+    except (asyncio.IncompleteReadError, ConnectionResetError, OSError):
+        pass
+    finally:
+        if not engine.connected:
+            engine.stop_decoder(reset_standby=True)
+        try:
+            writer.close()
+        except Exception:
+            pass
 
 
-async def handle_client(reader, writer):
+async def handle_http(reader, writer):
     try:
         raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
     except Exception:
@@ -581,6 +652,10 @@ async def handle_client(reader, writer):
             k, v = line.split(":", 1)
             headers[k.strip().lower()] = v.strip()
 
+    if headers.get("upgrade", "").lower() == "websocket" and path == "/video":
+        await handle_web_video_ws(reader, writer, headers)
+        return
+
     content_len = int(headers.get("content-length", "0") or "0")
     body_bytes = b""
     if content_len > 0:
@@ -590,75 +665,87 @@ async def handle_client(reader, writer):
             body_bytes = b""
 
     if method == "OPTIONS":
-        resp = ("HTTP/1.1 204 No Content\r\n" + cors_headers() + "Content-Length: 0\r\n\r\n").encode("ascii")
-        writer.write(resp)
+        writer.write(("HTTP/1.1 204 No Content\r\n" + cors_headers() + "Content-Length: 0\r\n\r\n").encode("ascii"))
         await writer.drain()
         writer.close()
         return
 
     if method == "GET" and path == "/status":
-        dev, label = find_virtual_camera()
+        lan_ip = get_lan_ip()
         body = json.dumps({
-            "ok": bool(dev),
-            "device": dev,
-            "label": label,
-            "native": HAS_GST_WEBRTC,
-            "code": peer_client.code if peer_client else "",
-            "streaming": peer_client.connected if peer_client else False,
+            "ok": bool(engine.dev),
+            "device": engine.dev,
+            "label": engine.label,
+            "code": engine.code,
+            "lanIp": lan_ip,
+            "tcpPort": TCP_PORT,
+            "pairUri": f"usephone://{lan_ip}:{TCP_PORT}/{engine.code}",
+            "streaming": engine.connected,
+            "transport": engine.client_transport,
+            "clientName": engine.client_name,
+            "fps": engine.measured_fps,
+            "width": OUT_W,
+            "height": OUT_H,
         }).encode("utf-8")
-        resp = (
-            "HTTP/1.1 200 OK\r\n"
-            + cors_headers()
+        writer.write((
+            "HTTP/1.1 200 OK\r\n" + cors_headers()
             + "Content-Type: application/json\r\n"
-            + f"Content-Length: {len(body)}\r\n"
-            + "Connection: close\r\n\r\n"
-        ).encode("ascii") + body
-        writer.write(resp)
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii") + body)
         await writer.drain()
         writer.close()
         return
 
-    if method == "POST" and path == "/new-code" and peer_client:
-        code = await peer_client.new_code()
-        body = json.dumps({"code": code}).encode("utf-8")
-        resp = (
-            "HTTP/1.1 200 OK\r\n"
-            + cors_headers()
-            + "Content-Type: application/json\r\n"
-            + f"Content-Length: {len(body)}\r\n"
-            + "Connection: close\r\n\r\n"
-        ).encode("ascii") + body
-        writer.write(resp)
+    if method == "GET" and path == "/preview.jpg":
+        jpg = await asyncio.get_running_loop().run_in_executor(None, engine.get_preview_jpeg)
+        writer.write((
+            "HTTP/1.1 200 OK\r\n" + cors_headers()
+            + "Content-Type: image/jpeg\r\nCache-Control: no-store\r\n"
+            + f"Content-Length: {len(jpg)}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii") + jpg)
         await writer.drain()
         writer.close()
         return
 
-    if method == "POST" and path == "/disconnect" and peer_client:
-        code = await peer_client.new_code()
-        body = json.dumps({"code": code}).encode("utf-8")
-        resp = (
-            "HTTP/1.1 200 OK\r\n"
-            + cors_headers()
+    if method == "POST" and path in ("/new-code", "/disconnect"):
+        engine.code = rotate_code()
+        if active_native_writer:
+            try:
+                active_native_writer.close()
+            except Exception:
+                pass
+        body = json.dumps({"code": engine.code}).encode("utf-8")
+        writer.write((
+            "HTTP/1.1 200 OK\r\n" + cors_headers()
             + "Content-Type: application/json\r\n"
-            + f"Content-Length: {len(body)}\r\n"
-            + "Connection: close\r\n\r\n"
-        ).encode("ascii") + body
-        writer.write(resp)
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii") + body)
         await writer.drain()
         writer.close()
         return
 
-    if method == "POST" and path == "/control" and peer_client:
+    if method == "POST" and path == "/control":
         try:
             ctrl = json.loads(body_bytes.decode("utf-8"))
-            if "rotation" in ctrl or "mirror" in ctrl:
-                peer_client.update_transform(ctrl.get("rotation", 0), ctrl.get("mirror", False))
+            changed = False
+            if "rotation" in ctrl:
+                new_rot = int(ctrl["rotation"]) % 360
+                if new_rot != engine.user_rotation:
+                    engine.user_rotation = new_rot
+                    changed = True
+            if "mirror" in ctrl:
+                new_m = bool(ctrl["mirror"])
+                if new_m != engine.user_mirror:
+                    engine.user_mirror = new_m
+                    changed = True
             if isinstance(ctrl.get("filters"), dict):
-                peer_client.update_filters(ctrl["filters"])
+                engine.filters.update(ctrl["filters"])
+                changed = True
+            if changed and engine.connected and engine.client_transport == "native":
+                engine.restart_decoder()
         except Exception:
             pass
-        resp = ("HTTP/1.1 200 OK\r\n" + cors_headers() + "Content-Length: 2\r\nConnection: close\r\n\r\n{}").encode("ascii")
-        writer.write(resp)
+        writer.write(("HTTP/1.1 200 OK\r\n" + cors_headers() + "Content-Length: 2\r\nConnection: close\r\n\r\n{}").encode("ascii"))
         await writer.drain()
         writer.close()
         return
@@ -671,36 +758,40 @@ async def handle_client(reader, writer):
             ctype = ctype or "application/octet-stream"
             with open(target, "rb") as f:
                 body = f.read()
-            resp = (
+            writer.write((
                 "HTTP/1.1 200 OK\r\n"
                 + f"Content-Type: {ctype}\r\n"
-                + f"Content-Length: {len(body)}\r\n"
-                + "Connection: close\r\n\r\n"
-            ).encode("ascii") + body
-            writer.write(resp)
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + body)
             await writer.drain()
             writer.close()
             return
 
-    resp = ("HTTP/1.1 404 Not Found\r\n" + cors_headers() + "Content-Length: 0\r\nConnection: close\r\n\r\n").encode("ascii")
-    writer.write(resp)
+    writer.write(("HTTP/1.1 404 Not Found\r\n" + cors_headers() + "Content-Length: 0\r\nConnection: close\r\n\r\n").encode("ascii"))
     await writer.drain()
     writer.close()
 
 
 async def main():
-    global peer_client
+    engine.start()
+    threading.Thread(target=udp_discovery_loop, daemon=True).start()
+
+    http_srv = await asyncio.start_server(handle_http, HTTP_HOST, HTTP_PORT)
+    tcp_srv = await asyncio.start_server(handle_native_tcp, "0.0.0.0", TCP_PORT)
+
     loop = asyncio.get_running_loop()
-    peer_client = PeerJsClient(loop)
-    server = await asyncio.start_server(handle_client, HOST, PORT)
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, lambda: sys.exit(0))
-    print(f"usephone native bridge [gst_webrtc={HAS_GST_WEBRTC}] on http://{HOST}:{PORT}", flush=True)
-    await asyncio.gather(server.serve_forever(), peer_client.run_forever())
+        loop.add_signal_handler(sig, lambda: (engine.stop(), sys.exit(0)))
+
+    print(
+        f"usephone daemon ready | http://{HTTP_HOST}:{HTTP_PORT} | tcp://0.0.0.0:{TCP_PORT} | udp:{UDP_PORT} | cam={engine.dev} | code={engine.code}",
+        flush=True,
+    )
+    await asyncio.gather(http_srv.serve_forever(), tcp_srv.serve_forever())
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        pass
+        engine.stop()

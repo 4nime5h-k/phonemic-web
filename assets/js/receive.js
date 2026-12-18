@@ -10,6 +10,8 @@
   const obsLink = document.getElementById('obsLink');
   const rxCamBox = document.getElementById('rxCamBox');
   const rxVideo = document.getElementById('rxVideo');
+  const rxPreviewImg = document.getElementById('rxPreviewImg');
+  const nativeNetInfo = document.getElementById('nativeNetInfo');
   const obsVideo = document.getElementById('obsVideo');
 
   const filterPresets = document.getElementById('filterPresets');
@@ -32,6 +34,7 @@
   let retryTimer = null;
   let nativeMode = false;
   let nativePollTimer = null;
+  let previewPolling = false;
 
   let bridgeWs = null;
   let bridgePc = null;
@@ -115,12 +118,14 @@
       const data = await res.json();
       if (data.mode) bridgeMode = data.mode;
       if (data.ok) {
-        const suffix = data.native ? 'Native' : (data.mode === 'webrtc' ? 'HD' : 'Compat');
+        const resLabel = data.width && data.height ? `${data.width}×${data.height}` : 'HD';
+        const fpsLabel = data.fps ? ` · ${data.fps} fps` : '';
+        const isNative = Boolean(data.lanIp);
         setVcamBadge(
           data.streaming ? 'live' : 'ready',
           data.streaming
-            ? `Virtual Cam & Mic Live (${data.label || 'PhoneCam'} · ${suffix})`
-            : `Virtual Cam & Mic Ready (${data.label || 'PhoneCam'} · ${suffix})`
+            ? `PhoneCam Live (${resLabel}${fpsLabel})`
+            : (isNative ? `PhoneCam Ready (${resLabel})` : `Virtual Cam Ready (${data.label || 'PhoneCam'})`)
         );
       } else {
         setVcamBadge('off', 'Virtual Cam: No /dev/video* found');
@@ -486,21 +491,57 @@
     setStatus(false);
   }
 
+  function stopPreviewLoop() {
+    previewPolling = false;
+    if (rxPreviewImg) {
+      rxPreviewImg.style.display = 'none';
+      rxPreviewImg.onload = null;
+      rxPreviewImg.onerror = null;
+    }
+  }
+
+  function startPreviewLoop() {
+    if (previewPolling || !rxPreviewImg || !cfg.BRIDGE_URL) return;
+    previewPolling = true;
+    rxPreviewImg.style.display = 'block';
+    const nextFrame = () => {
+      if (!previewPolling || common.currentRoute() !== 'receive') {
+        stopPreviewLoop();
+        return;
+      }
+      rxPreviewImg.src = `${cfg.BRIDGE_URL}/preview.jpg?t=${Date.now()}`;
+    };
+    rxPreviewImg.onload = () => setTimeout(nextFrame, 120);
+    rxPreviewImg.onerror = () => setTimeout(nextFrame, 400);
+    nextFrame();
+  }
+
   function teardownPeer() {
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
     if (nativePollTimer) { clearInterval(nativePollTimer); nativePollTimer = null; }
+    stopPreviewLoop();
     clearActiveConnection();
     if (peer) { try { peer.destroy(); } catch (_) {} peer = null; }
   }
 
   function applyNativeStatus(data) {
-    if (!data || !data.native || !data.code) return false;
+    if (!data || !data.code || !data.lanIp) return false;
     nativeMode = true;
     codeDisplay.textContent = data.code;
     setStatus(Boolean(data.streaming));
-    rxCamBox.style.display = data.streaming ? 'block' : 'none';
-    const previewBox = rxCamBox.querySelector('.preview-box');
-    if (previewBox) previewBox.style.display = 'none';
+    if (nativeNetInfo) {
+      nativeNetInfo.style.display = 'block';
+      const client = data.streaming && data.clientName ? ` · Connected: ${data.clientName}` : '';
+      nativeNetInfo.textContent = `App LAN: ${data.lanIp}:${data.tcpPort || 19838}${client}`;
+    }
+    rxVideo.style.display = 'none';
+    if (data.streaming) {
+      rxCamBox.style.display = 'block';
+      startPreviewLoop();
+    } else {
+      stopPreviewLoop();
+      rxCamBox.style.display = 'none';
+    }
     return true;
   }
 
@@ -510,7 +551,10 @@
     if (applyNativeStatus(bridgeData)) {
       applyFilters();
       nativePollTimer = setInterval(async () => {
-        if (common.currentRoute() !== 'receive') return;
+        if (common.currentRoute() !== 'receive') {
+          stopPreviewLoop();
+          return;
+        }
         const d = await checkBridgeStatus();
         applyNativeStatus(d);
       }, 1500);
@@ -518,8 +562,9 @@
     }
 
     nativeMode = false;
-    const previewBox = rxCamBox.querySelector('.preview-box');
-    if (previewBox) previewBox.style.display = 'block';
+    if (nativeNetInfo) nativeNetInfo.style.display = 'none';
+    rxVideo.style.display = 'block';
+    stopPreviewLoop();
     const code = common.getOrCreateCode();
     codeDisplay.textContent = code;
 
