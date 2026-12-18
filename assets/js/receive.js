@@ -116,7 +116,13 @@
         setVcamBadge('off', 'Virtual Cam: No /dev/video* found');
       }
     } catch (_) {
-      setVcamBadge('off', 'Virtual Cam: Run setup script once');
+      const isHttps = location.protocol === 'https:';
+      setVcamBadge(
+        'off',
+        isHttps
+          ? 'Virtual Cam blocked (disable Brave Shields or open http://localhost:19837/#receive)'
+          : 'Virtual Cam: Run setup script once'
+      );
     }
   }
 

@@ -18,6 +18,7 @@ import base64
 import glob
 import hashlib
 import json
+import mimetypes
 import os
 import signal
 import struct
@@ -28,6 +29,7 @@ import threading
 HOST = os.environ.get("USEPHONE_BRIDGE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("USEPHONE_BRIDGE_PORT", "19837"))
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WEB_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 HAS_GST_WEBRTC = False
 try:
@@ -513,6 +515,25 @@ async def handle_client(reader, writer):
         await writer.drain()
         writer.close()
         return
+
+    if method == "GET":
+        rel = "index.html" if path == "/" else path.lstrip("/")
+        target = os.path.abspath(os.path.join(WEB_ROOT, rel))
+        if target.startswith(WEB_ROOT) and os.path.isfile(target):
+            ctype, _ = mimetypes.guess_type(target)
+            ctype = ctype or "application/octet-stream"
+            with open(target, "rb") as f:
+                body = f.read()
+            resp = (
+                "HTTP/1.1 200 OK\r\n"
+                + f"Content-Type: {ctype}\r\n"
+                + f"Content-Length: {len(body)}\r\n"
+                + "Connection: close\r\n\r\n"
+            ).encode("ascii") + body
+            writer.write(resp)
+            await writer.drain()
+            writer.close()
+            return
 
     resp = (
         "HTTP/1.1 404 Not Found\r\n"
