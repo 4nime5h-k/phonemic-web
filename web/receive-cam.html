@@ -31,7 +31,8 @@
     (function () {
       const videoEl = document.getElementById('obsVideo');
       const common = window.UsephoneCommon;
-      const code = common.getSavedCode();
+      const params = new URLSearchParams(location.search);
+      const code = params.get('code') || common.getSavedCode();
       if (!code) return;
 
       const sig = new window.UsephoneSignaling({

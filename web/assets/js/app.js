@@ -83,13 +83,66 @@
   let wakeLock = null;
   let pingTimer = null;
 
-  // Receiver AudioContext + AudioWorklet
+  // Receiver AudioContext + AudioWorklet + Virtual Cam Bridge
   let audioCtx = null;
   let workletNode = null;
   let sourceNode = null;
   let hiddenAudio = null;
   let lastJitterDelay = 0;
   let lastJitterCount = 0;
+  let camBridgeTimer = null;
+  let camBridgeBusy = false;
+  let camCanvas = null;
+
+  function stopCamBridge() {
+    if (camBridgeTimer) {
+      clearInterval(camBridgeTimer);
+      camBridgeTimer = null;
+    }
+    camBridgeBusy = false;
+  }
+
+  async function startCamBridge() {
+    stopCamBridge();
+    try {
+      const res = await fetch('http://127.0.0.1:4789/health');
+      if (!res.ok) return;
+    } catch (_) {
+      return;
+    }
+
+    if (!camCanvas) camCanvas = document.createElement('canvas');
+    const ctx = camCanvas.getContext('2d');
+
+    camBridgeTimer = setInterval(() => {
+      if (camBridgeBusy || !previewVideo.srcObject || previewVideo.videoWidth === 0) return;
+      if (camCanvas.width !== previewVideo.videoWidth || camCanvas.height !== previewVideo.videoHeight) {
+        camCanvas.width = previewVideo.videoWidth;
+        camCanvas.height = previewVideo.videoHeight;
+      }
+
+      ctx.save();
+      ctx.filter = common.buildCssFilter(filters);
+      if (filters.mirror) {
+        ctx.translate(camCanvas.width, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(previewVideo, 0, 0, camCanvas.width, camCanvas.height);
+      ctx.restore();
+
+      camBridgeBusy = true;
+      camCanvas.toBlob((blob) => {
+        if (!blob) { camBridgeBusy = false; return; }
+        fetch('http://127.0.0.1:4789/frame', {
+          method: 'POST',
+          headers: { 'Content-Type': 'image/jpeg' },
+          body: blob
+        })
+          .catch(() => {})
+          .finally(() => { camBridgeBusy = false; });
+      }, 'image/jpeg', 0.85);
+    }, 33);
+  }
 
   function setStatus(connected, text) {
     statusDot.classList.toggle('live', Boolean(connected));
@@ -523,6 +576,7 @@
 
   // Signaling Session Management
   function stopSignaling(deleteRoom) {
+    stopCamBridge();
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     if (signaling) {
       signaling.close(deleteRoom);
@@ -552,7 +606,10 @@
       },
       onTrack: (stream) => {
         if (stream.getAudioTracks().length > 0) setupAudioPipeline(stream);
-        if (stream.getVideoTracks().length > 0) previewVideo.srcObject = stream;
+        if (stream.getVideoTracks().length > 0) {
+          previewVideo.srcObject = stream;
+          startCamBridge();
+        }
       },
       onData: async (msg) => {
         if (!msg || typeof msg !== 'object') return;

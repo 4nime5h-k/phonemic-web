@@ -206,13 +206,26 @@
     async replaceOrAddStream(localStream) {
       if (!this.pc || !localStream) return;
       const senders = this.pc.getSenders();
+      let addedNew = false;
+
       for (const track of localStream.getTracks()) {
         const existing = senders.find((s) => s.track && s.track.kind === track.kind);
         if (existing) {
           await existing.replaceTrack(track);
         } else {
           this.pc.addTrack(track, localStream);
+          addedNew = true;
         }
+      }
+
+      if (addedNew) {
+        const offer = await this.pc.createOffer();
+        const modeCfg = cfg.AUDIO_MODES[this.audioMode] || cfg.AUDIO_MODES.low;
+        const mungedSdp = common.mungeAudioSdp(offer.sdp, modeCfg);
+        await this.pc.setLocalDescription({ type: 'offer', sdp: mungedSdp });
+        this.appliedAnswerSdp = null;
+        this.iceIndex = 0;
+        await this.api('/offer', 'POST', { code: this.code, sdp: mungedSdp });
       }
     }
 
