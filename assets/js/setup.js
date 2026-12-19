@@ -10,17 +10,30 @@
   const OS_STEPS = {
     windows: [
       {
-        title: 'Install VB-Cable',
-        desc: 'Free virtual audio cable from vb-audio.com/Cable. Run the installer as administrator, then restart.',
-        link: { text: 'Download VB-Cable', url: 'https://vb-audio.com/Cable/' }
+        title: 'Install OBS Studio (virtual camera provider)',
+        desc: 'Windows needs a virtual-camera provider. Install OBS Studio; it supplies “OBS Virtual Camera”, which video-call apps can select.',
+        link: { text: 'Download OBS Studio', url: 'https://obsproject.com/download' }
       },
       {
-        title: 'Set the output',
-        desc: 'Choose “CABLE Input (VB-Audio Virtual Cable)” as the output device below.'
+        title: 'Pair your phone in the Receiver',
+        desc: 'Open usephone on this Windows PC, go to Receiver, enter its 6-digit code on your Android phone, and wait until the live preview appears.'
       },
       {
-        title: 'Pick the mic',
-        desc: 'In Zoom, Meet, Discord, or OBS, choose “CABLE Output (VB-Audio Virtual Cable)” as the microphone.'
+        title: 'Open the clean camera view',
+        desc: 'Click “OBS Clean View” on the Receiver page. It changes the same connected tab to a full-window camera preview without breaking the phone connection.'
+      },
+      {
+        title: 'Add the preview to OBS',
+        desc: 'In OBS, add a Window Capture source and select the browser window showing the usephone clean camera view. Make the source fill the canvas.'
+      },
+      {
+        title: 'Start the Windows virtual camera',
+        desc: 'Click “Start Virtual Camera” in OBS. In Google Meet, open Settings → Video → Camera and select “OBS Virtual Camera”. Keep OBS running during the call.'
+      },
+      {
+        title: 'Set up the phone microphone (optional)',
+        desc: 'Install VB-CABLE, choose “CABLE Input” as the usephone output below, then select “CABLE Output” as the microphone in Meet.',
+        link: { text: 'Download VB-CABLE', url: 'https://vb-audio.com/Cable/' }
       }
     ],
     macos: [
