@@ -13,6 +13,21 @@ flowchart LR
     Mic --> Apps
 ```
 
+## Windows Setup
+
+Windows does not expose a browser's incoming WebRTC stream as a camera device by itself. Use OBS Studio as the Windows virtual-camera provider:
+
+1. Install [OBS Studio](https://obsproject.com/download).
+2. Open usephone on the Windows PC and go to **Receiver**. Enter the displayed 6-digit code on the Android phone and wait for the live preview.
+3. Click **OBS Clean View** in the Receiver page. This switches the same connected browser tab to a clean full-window preview, preserving the active phone connection.
+4. In OBS, add a **Window Capture** source and select the browser window showing the usephone clean camera view. Fit the source to the OBS canvas.
+5. Click **Start Virtual Camera** in OBS.
+6. In Google Meet, open **Settings → Video → Camera** and select **OBS Virtual Camera**. Keep OBS running while using the camera.
+
+For phone audio, install [VB-CABLE](https://vb-audio.com/Cable/), choose **CABLE Input** as the usephone output device, and select **CABLE Output** as the microphone in Meet.
+
+This provides a selectable Windows camera through OBS; it is not a standalone native PhoneCam driver. The Linux setup below continues to use the native `PhoneCam` virtual device.
+
 ## Ubuntu Setup
 
 Run once in your terminal:
