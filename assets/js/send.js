@@ -446,21 +446,96 @@
     }
   }
 
+  function mediaAccessError(error, requestedAudio, requestedVideo) {
+    const name = error && error.name ? error.name : 'UnknownError';
+    const device = requestedAudio && requestedVideo
+      ? 'camera and microphone'
+      : requestedVideo ? 'camera' : 'microphone';
+
+    if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return 'Camera/microphone access is unavailable because this page is not in a secure context. Open the sender using the HTTPS website (or localhost), not an ordinary HTTP address.';
+    }
+
+    switch (name) {
+      case 'NotAllowedError':
+      case 'PermissionDeniedError':
+        return `Chrome or Android blocked ${device} access. Allow ${device} for this site in Chrome site settings and in Android Settings, then reload the Sender page.`;
+      case 'NotFoundError':
+      case 'DevicesNotFoundError':
+        return `No usable ${device} was found. Check that the phone has the requested hardware and that it is enabled.`;
+      case 'NotReadableError':
+      case 'TrackStartError':
+        return `The ${device} exists but could not be opened. Close other camera/microphone apps and try again.`;
+      case 'OverconstrainedError':
+        return `The phone cannot satisfy the requested ${device} settings. Try again; the sender now uses more flexible capture settings.`;
+      case 'SecurityError':
+        return `The browser security policy blocked ${device} access. Use the HTTPS site and allow camera/microphone permissions.`;
+      case 'AbortError':
+        return `The phone interrupted ${device} startup. Close other apps using them and retry.`;
+      default:
+        return `Could not access the ${device} (${name}). Check Chrome site permissions and Android app permissions, then retry.`;
+    }
+  }
+
+  function getAudioConstraints() {
+    // Use ideals rather than hard requirements: many mobile devices do not
+    // expose an exact 48 kHz / mono capture mode to the browser.
+    return {
+      channelCount: { ideal: 1 },
+      sampleRate: { ideal: 48000 },
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true
+    };
+  }
+
   async function acquireMedia() {
     stopLocalStream();
     const wantAudio = streamType === 'mic' || streamType === 'both';
     const wantVideo = streamType === 'cam' || streamType === 'both';
 
-    localStream = await navigator.mediaDevices.getUserMedia({
-      audio: wantAudio ? {
-        channelCount: 1,
-        sampleRate: 48000,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true
-      } : false,
-      video: wantVideo ? buildVideoConstraints(false) : false
-    });
+    if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const error = new Error('Insecure or unsupported media context');
+      error.name = 'SecurityError';
+      throw error;
+    }
+
+    const audioConstraints = wantAudio ? getAudioConstraints() : false;
+    const videoConstraints = wantVideo ? buildVideoConstraints(false) : false;
+
+    try {
+      // Ask for the requested devices together first so the browser can show
+      // its normal combined permission prompt.
+      localStream = await navigator.mediaDevices.getUserMedia({
+        audio: audioConstraints,
+        video: videoConstraints
+      });
+    } catch (combinedError) {
+      // Some Android browser/device combinations fail a combined request even
+      // though each device works independently. Retry each requested device
+      // separately, then combine the tracks into one WebRTC MediaStream.
+      if (!(wantAudio && wantVideo)) throw combinedError;
+
+      let audioStream = null;
+      let videoStream = null;
+      try {
+        audioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+        videoStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: videoConstraints });
+        localStream = new MediaStream([
+          ...audioStream.getAudioTracks(),
+          ...videoStream.getVideoTracks()
+        ]);
+      } catch (fallbackError) {
+        if (audioStream) audioStream.getTracks().forEach((track) => track.stop());
+        if (videoStream) videoStream.getTracks().forEach((track) => track.stop());
+        // Identify the device whose individual retry failed so the user gets
+        // a useful Chrome/Android permission message instead of a generic one.
+        fallbackError.requestedAudio = !audioStream && wantAudio;
+        fallbackError.requestedVideo = !!audioStream && !videoStream && wantVideo;
+        fallbackError.combinedError = combinedError;
+        throw fallbackError;
+      }
+    }
 
     if (wantVideo) {
       const vTrack = localStream.getVideoTracks()[0];
@@ -543,8 +618,15 @@
 
     try {
       await acquireMedia();
-    } catch (_) {
-      disconnectSession('Mic/Camera permission denied.', false);
+    } catch (error) {
+      const wantAudio = streamType === 'mic' || streamType === 'both';
+      const wantVideo = streamType === 'cam' || streamType === 'both';
+      const message = mediaAccessError(
+        error,
+        error && typeof error.requestedAudio === 'boolean' ? error.requestedAudio : wantAudio,
+        error && typeof error.requestedVideo === 'boolean' ? error.requestedVideo : wantVideo
+      );
+      disconnectSession(message, false);
       return;
     }
 

@@ -79,7 +79,7 @@
 
       <section class="view c" id="v-send">
         <div id="s-idle">
-          <p class="small" style="margin-bottom:8px">Code from your computer</p>
+          <p class="small" style="margin-bottom:8px">Code from your computer · Allow camera and microphone when Chrome asks</p>
           <input class="pin" id="scode" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="000000" aria-label="6-digit code" autocomplete="one-time-code">
           <div class="err" id="serr" role="alert"></div>
         </div>
@@ -96,6 +96,7 @@
             <button type="button" data-stype="both">Mic + Cam</button>
           </div>
         </div>
+        <p class="small" style="margin-top:7px">Choose what to send before connecting. Mic is selected by default; choose Cam or Mic + Cam to use the phone camera.</p>
 
         <div class="micwrap" id="mw">
           <div class="ring" id="ring"></div>
