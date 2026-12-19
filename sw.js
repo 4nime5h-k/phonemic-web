@@ -1,4 +1,4 @@
-const CACHE_NAME = 'usephone-v1';
+const CACHE_NAME = 'usephone-v2';
 const APP_SHELL = [
   '/',
   '/index.html',
